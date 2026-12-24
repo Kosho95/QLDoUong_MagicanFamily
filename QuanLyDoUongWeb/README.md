@@ -2,6 +2,18 @@
 
 Ứng dụng Web fullstack (React 18 + Vite + Tailwind CSS / Node.js + Express + `mssql`) kết nối trực tiếp vào SQL Server database **`QuanLyDoUongDB`**. Không sử dụng dữ liệu giả (mock) và không thay thế DB bằng `localStorage`.
 
+## 0. Chuẩn bị Database trên SQL Server (dành cho người mới clone từ GitHub)
+
+Nếu trên máy chưa có sẵn `QuanLyDoUongDB`:
+
+1. Mở SSMS (hoặc `sqlcmd`) và chạy lần lượt 2 file SQL ở thư mục gốc repository:
+   - `QuanLyDoUongDB.sql` (tạo database, 14 bảng + `DoUong_History`, Trigger và Stored Procedure)
+   - `02_DuLieuMauQLDouong.sql` (nạp dữ liệu mẫu & 12.000 hóa đơn)
+2. Bật **TCP/IP cổng `1433`** để Backend Node.js (`mssql`) kết nối được:
+   - Nhấn `Win + R` → gõ `SQLServerManager16.msc` (hoặc `SQLServerManager15.msc`) → **SQL Server Network Configuration** → **Protocols for MSSQLSERVER** → **Enable TCP/IP**.
+   - Trong tab **IP Addresses** → mục **IPAll**: đặt **TCP Port** = `1433` (để trống **TCP Dynamic Ports**).
+   - Vào **SQL Server Services** → **Restart** dịch vụ `SQL Server (MSSQLSERVER)`.
+
 ## 1. Cấu hình môi trường `.env`
 
 Sao chép file mẫu và tự điền thông tin đăng nhập SQL Server trên máy của bạn (không commit `.env` lên Git):
