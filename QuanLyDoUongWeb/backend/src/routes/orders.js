@@ -1,0 +1,430 @@
+import { Router } from 'express';
+import { getPool, sql } from '../config/db.js';
+import {
+  AppError,
+  asyncHandler,
+  extractSqlErrorInfo,
+  parsePositiveInt,
+} from '../utils/errors.js';
+import { formatLocalDateTime } from '../utils/time.js';
+
+const router = Router();
+
+const ALLOWED_PAYMENT_METHODS = ['Tiền mặt', 'Chuyển khoản', 'Ví điện tử', 'Thẻ'];
+
+function safeParseJson(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+router.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 20));
+    const offset = (page - 1) * pageSize;
+
+    const pool = await getPool();
+    const request = pool.request();
+    const conditions = [];
+
+    if (req.query.branchId !== undefined && req.query.branchId !== '') {
+      request.input('MaCN', sql.Int, parsePositiveInt(req.query.branchId, 'branchId'));
+      conditions.push('hd.MaCN = @MaCN');
+    }
+
+    if (req.query.orderId !== undefined && req.query.orderId !== '') {
+      request.input('MaHD', sql.Int, parsePositiveInt(req.query.orderId, 'orderId'));
+      conditions.push('hd.MaHD = @MaHD');
+    }
+
+    if (req.query.phone && String(req.query.phone).trim()) {
+      request.input('Phone', sql.VarChar(20), `%${String(req.query.phone).trim()}%`);
+      conditions.push('kh.SoDienThoai LIKE @Phone');
+    }
+
+    if (req.query.fromDate && String(req.query.fromDate).trim()) {
+      request.input('FromDate', sql.Date, String(req.query.fromDate).trim());
+      conditions.push('hd.ThoiGianLap >= CAST(@FromDate AS DATETIME2(0))');
+    }
+
+    if (req.query.toDate && String(req.query.toDate).trim()) {
+      request.input('ToDate', sql.Date, String(req.query.toDate).trim());
+      conditions.push('hd.ThoiGianLap < DATEADD(DAY, 1, CAST(@ToDate AS DATETIME2(0)))');
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    request.input('Offset', sql.Int, offset);
+    request.input('PageSize', sql.Int, pageSize);
+
+    const countRes = await request.query(`
+      SELECT COUNT(*) AS TotalItems
+      FROM dbo.HoaDon hd
+      LEFT JOIN dbo.KhachHang kh ON hd.MaKH = kh.MaKH
+      ${where}
+    `);
+
+    const listRes = await request.query(`
+      SELECT
+        hd.MaHD,
+        hd.MaCN,
+        cn.TenCN,
+        hd.MaNV,
+        nv.HoTen AS TenNV,
+        hd.MaKH,
+        kh.HoTen AS TenKH,
+        kh.SoDienThoai AS SdtKH,
+        hd.ThoiGianLap,
+        hd.TongTien,
+        hd.PhuongThucTT,
+        hd.TrangThaiHD,
+        (SELECT SUM(ct.SoLuong) FROM dbo.ChiTietHoaDon ct WHERE ct.MaHD = hd.MaHD) AS TongSoLy,
+        (SELECT COUNT(*) FROM dbo.ChiTietHoaDon ct WHERE ct.MaHD = hd.MaHD) AS SoDongMon
+      FROM dbo.HoaDon hd
+      JOIN dbo.ChiNhanh cn ON hd.MaCN = cn.MaCN
+      JOIN dbo.NhanVien nv ON hd.MaNV = nv.MaNV
+      LEFT JOIN dbo.KhachHang kh ON hd.MaKH = kh.MaKH
+      ${where}
+      ORDER BY hd.MaHD DESC
+      OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY
+    `);
+
+    const totalItems = Number(countRes.recordset[0]?.TotalItems || 0);
+    const data = listRes.recordset.map((r) => ({
+      ...r,
+      TongTien: Number(r.TongTien),
+      TongSoLy: Number(r.TongSoLy || 0),
+      SoDongMon: Number(r.SoDongMon || 0),
+      ThoiGianLap: formatLocalDateTime(r.ThoiGianLap),
+    }));
+
+    res.json({
+      data,
+      pagination: {
+        page,
+        pageSize,
+        totalItems,
+        totalPages: Math.max(1, Math.ceil(totalItems / pageSize)),
+      },
+    });
+  })
+);
+
+router.get(
+  '/:id',
+  asyncHandler(async (req, res) => {
+    const orderId = parsePositiveInt(req.params.id, 'MaHD');
+    const pool = await getPool();
+    const request = pool.request();
+    request.input('MaHD', sql.Int, orderId);
+
+    const headerRes = await request.query(`
+      SELECT
+        hd.MaHD,
+        hd.MaCN,
+        cn.TenCN,
+        hd.MaNV,
+        nv.HoTen AS TenNV,
+        nv.ViTri AS ViTriNV,
+        hd.MaKH,
+        kh.HoTen AS TenKH,
+        kh.SoDienThoai AS SdtKH,
+        kh.DiemTichLuy AS DiemHienTai,
+        kh.HangThanhVien,
+        hd.ThoiGianLap,
+        hd.TongTien,
+        hd.PhuongThucTT,
+        hd.TrangThaiHD
+      FROM dbo.HoaDon hd
+      JOIN dbo.ChiNhanh cn ON hd.MaCN = cn.MaCN
+      JOIN dbo.NhanVien nv ON hd.MaNV = nv.MaNV
+      LEFT JOIN dbo.KhachHang kh ON hd.MaKH = kh.MaKH
+      WHERE hd.MaHD = @MaHD
+    `);
+
+    if (!headerRes.recordset.length) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Không tìm thấy hóa đơn.');
+    }
+
+    const itemsRes = await request.query(`
+      SELECT
+        ct.MaCTHD,
+        ct.MaHD,
+        ct.MaDU,
+        du.TenDU,
+        dm.TenDM,
+        ct.SoLuong,
+        ct.DonGiaCoBan,
+        ct.TuyChonJSON,
+        ct.TienTuyChon,
+        ct.ThanhTien
+      FROM dbo.ChiTietHoaDon ct
+      JOIN dbo.DoUong du ON ct.MaDU = du.MaDU
+      JOIN dbo.DanhMuc dm ON du.MaDM = dm.MaDM
+      WHERE ct.MaHD = @MaHD
+      ORDER BY ct.MaCTHD
+    `);
+
+    const header = headerRes.recordset[0];
+    res.json({
+      data: {
+        ...header,
+        TongTien: Number(header.TongTien),
+        ThoiGianLap: formatLocalDateTime(header.ThoiGianLap),
+        items: itemsRes.recordset.map((item) => ({
+          ...item,
+          DonGiaCoBan: Number(item.DonGiaCoBan),
+          TienTuyChon: Number(item.TienTuyChon),
+          ThanhTien: Number(item.ThanhTien),
+          TuyChonParsed: safeParseJson(item.TuyChonJSON),
+        })),
+      },
+    });
+  })
+);
+
+router.post(
+  '/',
+  asyncHandler(async (req, res) => {
+    const body = req.body ?? {};
+    const branchId = parsePositiveInt(body.branchId, 'branchId');
+    const employeeId = parsePositiveInt(body.employeeId, 'employeeId');
+    const customerId =
+      body.customerId === null || body.customerId === undefined || body.customerId === ''
+        ? null
+        : parsePositiveInt(body.customerId, 'customerId');
+
+    const paymentMethod = String(body.paymentMethod ?? '').trim();
+    if (!ALLOWED_PAYMENT_METHODS.includes(paymentMethod)) {
+      throw new AppError(
+        400,
+        'INVALID_PAYMENT_METHOD',
+        `Phương thức thanh toán không hợp lệ. Chỉ chấp nhận: ${ALLOWED_PAYMENT_METHODS.join(', ')}.`
+      );
+    }
+
+    // Chặn mảng rỗng / NULL (SP_TaoDonBanHang gốc dùng ISJSON = 0 nên sẽ lọt NULL)
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      throw new AppError(400, 'EMPTY_ITEMS', 'Đơn hàng phải có ít nhất 1 món.');
+    }
+
+    const pool = await getPool();
+
+    // Kiểm tra ChiNhanh & NhanVien (chặn nhân viên sai chi nhánh)
+    const contextReq = pool.request();
+    contextReq.input('MaCN', sql.Int, branchId);
+    contextReq.input('MaNV', sql.Int, employeeId);
+
+    const branchRes = await contextReq.query(
+      'SELECT MaCN, TenCN, TrangThai FROM dbo.ChiNhanh WHERE MaCN = @MaCN'
+    );
+    if (!branchRes.recordset.length) {
+      throw new AppError(404, 'BRANCH_NOT_FOUND', 'Chi nhánh không tồn tại.');
+    }
+    if (!branchRes.recordset[0].TrangThai) {
+      throw new AppError(400, 'BRANCH_INACTIVE', 'Chi nhánh này đang tạm ngưng hoạt động.');
+    }
+
+    const empRes = await contextReq.query(
+      'SELECT MaNV, MaCN, HoTen, ViTri FROM dbo.NhanVien WHERE MaNV = @MaNV'
+    );
+    if (!empRes.recordset.length) {
+      throw new AppError(404, 'EMPLOYEE_NOT_FOUND', 'Nhân viên không tồn tại.');
+    }
+    if (Number(empRes.recordset[0].MaCN) !== branchId) {
+      throw new AppError(
+        400,
+        'EMPLOYEE_WRONG_BRANCH',
+        `Nhân viên "${empRes.recordset[0].HoTen}" không thuộc chi nhánh đã chọn.`
+      );
+    }
+
+    // Kiểm tra khách hàng (nếu không phải khách vãng lai)
+    let pointsBefore = null;
+    if (customerId !== null) {
+      const custReq = pool.request();
+      custReq.input('MaKH', sql.Int, customerId);
+      const custRes = await custReq.query(
+        'SELECT MaKH, HoTen, DiemTichLuy, HangThanhVien FROM dbo.KhachHang WHERE MaKH = @MaKH'
+      );
+      if (!custRes.recordset.length) {
+        throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Không tìm thấy khách hàng thành viên.');
+      }
+      pointsBefore = Number(custRes.recordset[0].DiemTichLuy);
+    }
+
+    // Tải bảng giá chuẩn từ DB (TUYỆT ĐỐI không tin giá từ Frontend!)
+    const [drinksRes, optionsRes] = await Promise.all([
+      pool.request().query('SELECT MaDU, TenDU, GiaCoBan, TrangThaiBan FROM dbo.DoUong'),
+      pool
+        .request()
+        .query('SELECT LoaiTuyChon, TenTuyChon, GiaCongThem FROM dbo.TuyChonPhaChe'),
+    ]);
+
+    const drinkMap = new Map(drinksRes.recordset.map((d) => [Number(d.MaDU), d]));
+    const optionMap = new Map(
+      optionsRes.recordset.map((o) => [`${o.LoaiTuyChon}::${o.TenTuyChon}`, o])
+    );
+
+    const trustedItems = body.items.map((rawItem, idx) => {
+      const drinkId = parsePositiveInt(rawItem?.drinkId ?? rawItem?.MaDU, `items[${idx}].drinkId`);
+      const quantity = parsePositiveInt(
+        rawItem?.quantity ?? rawItem?.SoLuong,
+        `items[${idx}].quantity`
+      );
+
+      const drink = drinkMap.get(drinkId);
+      if (!drink) {
+        throw new AppError(404, 'DRINK_NOT_FOUND', `Món #${drinkId} không tồn tại.`);
+      }
+      if (!drink.TrangThaiBan) {
+        throw new AppError(
+          400,
+          'DRINK_UNAVAILABLE',
+          `Món "${drink.TenDU}" hiện đang tạm ngưng bán.`
+        );
+      }
+
+      const rawOpt = rawItem?.options ?? rawItem?.TuyChon ?? {};
+      const extractName = (val, fallback) => {
+        if (typeof val === 'string' && val.trim()) return val.trim();
+        if (val && typeof val === 'object' && typeof val.ten === 'string' && val.ten.trim()) {
+          return val.ten.trim();
+        }
+        return fallback;
+      };
+
+      const sizeName = extractName(rawOpt.size, 'M');
+      const sugarName = extractName(rawOpt.duong ?? rawOpt.sugar, '100%');
+      const iceName = extractName(rawOpt.da ?? rawOpt.ice, 'Bình thường');
+
+      const sizeRow = optionMap.get(`Size::${sizeName}`);
+      const sugarRow = optionMap.get(`Đường::${sugarName}`);
+      const iceRow = optionMap.get(`Đá::${iceName}`);
+
+      if (!sizeRow) {
+        throw new AppError(400, 'INVALID_OPTION', `Size "${sizeName}" không hợp lệ.`);
+      }
+      if (!sugarRow) {
+        throw new AppError(400, 'INVALID_OPTION', `Mức đường "${sugarName}" không hợp lệ.`);
+      }
+      if (!iceRow) {
+        throw new AppError(400, 'INVALID_OPTION', `Mức đá "${iceName}" không hợp lệ.`);
+      }
+
+      const rawToppings = Array.isArray(rawOpt.topping ?? rawOpt.toppings)
+        ? rawOpt.topping ?? rawOpt.toppings
+        : [];
+
+      const seenToppings = new Set();
+      const trustedToppings = [];
+      for (const tp of rawToppings) {
+        const tpName = typeof tp === 'string' ? tp.trim() : String(tp?.ten ?? '').trim();
+        if (!tpName || seenToppings.has(tpName)) continue;
+        const tpRow = optionMap.get(`Topping::${tpName}`);
+        if (!tpRow) {
+          throw new AppError(400, 'INVALID_OPTION', `Topping "${tpName}" không hợp lệ.`);
+        }
+        seenToppings.add(tpName);
+        trustedToppings.push({
+          ten: tpRow.TenTuyChon,
+          gia: Number(tpRow.GiaCongThem),
+        });
+      }
+
+      return {
+        MaDU: drinkId,
+        SoLuong: quantity,
+        TuyChon: {
+          size: { ten: sizeRow.TenTuyChon, gia: Number(sizeRow.GiaCongThem) },
+          duong: { ten: sugarRow.TenTuyChon, gia: Number(sugarRow.GiaCongThem) },
+          da: { ten: iceRow.TenTuyChon, gia: Number(iceRow.GiaCongThem) },
+          topping: trustedToppings,
+        },
+      };
+    });
+
+    const jsonPayload = JSON.stringify(trustedItems);
+
+    let spResult;
+    try {
+      const spReq = pool.request();
+      spReq.input('MaCN', sql.Int, branchId);
+      spReq.input('MaNV', sql.Int, employeeId);
+      spReq.input('MaKH', sql.Int, customerId);
+      spReq.input('PhuongThucTT', sql.NVarChar(30), paymentMethod);
+      spReq.input('DanhSachMonJSON', sql.NVarChar(sql.MAX), jsonPayload);
+      spResult = await spReq.execute('dbo.SP_TaoDonBanHang');
+    } catch (err) {
+      const sqlInfo = extractSqlErrorInfo(err);
+      if (sqlInfo.number === 50001 || sqlInfo.number === 50002 || sqlInfo.number === 50003) {
+        throw new AppError(409, `SQL_${sqlInfo.number}`, sqlInfo.message, {
+          sqlErrorNumber: sqlInfo.number,
+          rolledBack: true,
+        });
+      }
+      throw err;
+    }
+
+    const createdRow = spResult.recordset?.[0];
+    const newOrderId = Number(createdRow?.MaHoaDonMoi);
+
+    // Đọc lại biên lai chính thức từ SQL Server để trả về UI
+    const verifyReq = pool.request();
+    verifyReq.input('MaHD', sql.Int, newOrderId);
+
+    const headerRes = await verifyReq.query(`
+      SELECT
+        hd.MaHD, hd.MaCN, cn.TenCN, hd.MaNV, nv.HoTen AS TenNV,
+        hd.MaKH, kh.HoTen AS TenKH, kh.SoDienThoai AS SdtKH,
+        kh.DiemTichLuy AS DiemHienTai, kh.HangThanhVien,
+        hd.ThoiGianLap, hd.TongTien, hd.PhuongThucTT, hd.TrangThaiHD
+      FROM dbo.HoaDon hd
+      JOIN dbo.ChiNhanh cn ON hd.MaCN = cn.MaCN
+      JOIN dbo.NhanVien nv ON hd.MaNV = nv.MaNV
+      LEFT JOIN dbo.KhachHang kh ON hd.MaKH = kh.MaKH
+      WHERE hd.MaHD = @MaHD
+    `);
+
+    const itemsRes = await verifyReq.query(`
+      SELECT
+        ct.MaCTHD, ct.MaDU, du.TenDU, ct.SoLuong,
+        ct.DonGiaCoBan, ct.TuyChonJSON, ct.TienTuyChon, ct.ThanhTien
+      FROM dbo.ChiTietHoaDon ct
+      JOIN dbo.DoUong du ON ct.MaDU = du.MaDU
+      WHERE ct.MaHD = @MaHD
+      ORDER BY ct.MaCTHD
+    `);
+
+    const header = headerRes.recordset[0];
+    const pointsAfter = header?.DiemHienTai !== null && header?.DiemHienTai !== undefined
+      ? Number(header.DiemHienTai)
+      : null;
+
+    res.status(201).json({
+      message: createdRow?.ThongBao || 'Bán hàng thành công!',
+      orderId: newOrderId,
+      data: {
+        ...header,
+        TongTien: Number(header.TongTien),
+        ThoiGianLap: formatLocalDateTime(header.ThoiGianLap),
+        pointsBefore,
+        pointsEarned:
+          pointsBefore !== null && pointsAfter !== null ? pointsAfter - pointsBefore : 0,
+        items: itemsRes.recordset.map((item) => ({
+          ...item,
+          DonGiaCoBan: Number(item.DonGiaCoBan),
+          TienTuyChon: Number(item.TienTuyChon),
+          ThanhTien: Number(item.ThanhTien),
+          TuyChonParsed: safeParseJson(item.TuyChonJSON),
+        })),
+      },
+    });
+  })
+);
+
+export default router;

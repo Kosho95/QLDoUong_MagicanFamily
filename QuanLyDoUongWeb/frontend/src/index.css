@@ -1,0 +1,71 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Layer 1 & 2: Artisanal Tea & Coffee House Semantic Tokens */
+  --bg-canvas: #f8f5f0;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1ece4;
+
+  --border-default: #e6dfd4;
+  --border-strong: #d4c8b8;
+
+  --text-primary: #221a15;
+  --text-secondary: #5a4b41;
+  --text-muted: #7f6e62;
+
+  /* Espresso Roast primary + Warm Amber accent */
+  --color-brand: #7c3a1d;
+  --color-brand-hover: #632c14;
+  --color-brand-soft: #f9efe9;
+  --color-brand-border: #e5c9b8;
+
+  --color-accent: #b45309;
+  --color-accent-soft: #fef3c7;
+
+  /* Semantic statuses */
+  --color-success: #166534;
+  --color-success-soft: #ecfdf3;
+  --color-warning: #c2410c;
+  --color-warning-soft: #fff4ed;
+  --color-danger: #b91c1c;
+  --color-danger-soft: #fef2f2;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    font-family: 'Be Vietnam Pro', system-ui, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d4c8b8;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b8a895;
+}
