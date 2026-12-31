@@ -38,7 +38,11 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Microsoft Office temporary lock files
+# Microsoft Office documents & personal study docs (không đẩy lên GitHub)
+*.docx
+*.doc
+docs/
+**/docs/
 ~$*.docx
 ~$*.xlsx
 ~$*.pptx

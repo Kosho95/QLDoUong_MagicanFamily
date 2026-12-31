@@ -30,7 +30,10 @@ coverage/
 .vite/
 .tmp_*/
 
-# Office lock files
+# Personal study docs & Office files (không đẩy lên GitHub)
+*.docx
+*.doc
+docs/
 ~$*.docx
 ~$*.xlsx
 ~$*.pptx
