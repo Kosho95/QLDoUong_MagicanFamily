@@ -8,8 +8,15 @@ import {
   parsePositiveNumber,
 } from '../utils/errors.js';
 import { formatLocalDateTime } from '../utils/time.js';
+import {
+  requireAuth,
+  requireRole,
+  resolveScopedBranchId,
+} from '../middleware/auth.js';
 
 const router = Router();
+
+router.use(requireAuth, requireRole('Admin', 'QuanLy'));
 
 router.get(
   '/',
@@ -18,12 +25,13 @@ router.get(
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 20));
     const offset = (page - 1) * pageSize;
 
+    const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
     const pool = await getPool();
     const request = pool.request();
     const conditions = [];
 
-    if (req.query.branchId !== undefined && req.query.branchId !== '') {
-      request.input('MaCN', sql.Int, parsePositiveInt(req.query.branchId, 'branchId'));
+    if (scopedBranchId !== null) {
+      request.input('MaCN', sql.Int, scopedBranchId);
       conditions.push('pn.MaCN = @MaCN');
     }
 
@@ -105,17 +113,24 @@ router.get(
       throw new AppError(404, 'IMPORT_NOT_FOUND', 'Không tìm thấy phiếu nhập kho.');
     }
 
-    const itemsRes = await request.query(`
-      SELECT
-        ct.MaCTPN, ct.MaPN, ct.MaNL, nl.TenNL, nl.DonViTinh,
-        ct.SoLuongNhap, ct.DonGiaNhap, ct.ThanhTienNhap
-      FROM dbo.ChiTietPhieuNhap ct
-      JOIN dbo.NguyenLieu nl ON ct.MaNL = nl.MaNL
-      WHERE ct.MaPN = @MaPN
-      ORDER BY ct.MaCTPN
-    `);
-
     const header = headerRes.recordset[0];
+    if (req.user.vaiTro === 'QuanLy' && Number(header.MaCN) !== Number(req.user.maCN)) {
+      throw new AppError(403, 'FORBIDDEN_BRANCH', 'Không có quyền xem phiếu nhập chi nhánh khác.');
+    }
+
+    const itemsRes = await pool
+      .request()
+      .input('MaPN', sql.Int, id)
+      .query(`
+        SELECT
+          ct.MaCTPN, ct.MaPN, ct.MaNL, nl.TenNL, nl.DonViTinh,
+          ct.SoLuongNhap, ct.DonGiaNhap, ct.ThanhTienNhap
+        FROM dbo.ChiTietPhieuNhap ct
+        JOIN dbo.NguyenLieu nl ON ct.MaNL = nl.MaNL
+        WHERE ct.MaPN = @MaPN
+        ORDER BY ct.MaCTPN
+      `);
+
     res.json({
       data: {
         ...header,
@@ -136,8 +151,9 @@ router.post(
   '/',
   asyncHandler(async (req, res) => {
     const body = req.body ?? {};
-    const branchId = parsePositiveInt(body.branchId, 'branchId');
-    const employeeId = parsePositiveInt(body.employeeId, 'employeeId');
+    const scopedBranchId = resolveScopedBranchId(req.user, body.branchId);
+    const branchId = scopedBranchId ?? parsePositiveInt(body.branchId, 'branchId');
+    const employeeId = parsePositiveInt(body.employeeId ?? req.user.maNV, 'employeeId');
     const supplierId = parsePositiveInt(body.supplierId, 'supplierId');
     const note = body.note ? String(body.note).trim().slice(0, 255) : null;
 
@@ -158,8 +174,6 @@ router.post(
     }));
 
     const pool = await getPool();
-
-    // Kiểm tra chi nhánh, nhân viên đúng chi nhánh, nhà cung cấp & nguyên liệu
     const branchReq = pool.request().input('MaCN', sql.Int, branchId);
     const empReq = pool.request().input('MaNV', sql.Int, employeeId);
     const supReq = pool.request().input('MaNCC', sql.Int, supplierId);
@@ -195,35 +209,32 @@ router.post(
       }
     }
 
-    // Giao dịch Transaction: chèn PhieuNhapKho rồi ChiTietPhieuNhap
-    // Trigger TRG_ChiTietPhieuNhap_CongTonKho tự MERGE cộng kho và tính TongTienNhap
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     let newMaPN;
     try {
-      const headerReq = new sql.Request(transaction);
-      headerReq.input('MaCN', sql.Int, branchId);
-      headerReq.input('MaNV', sql.Int, employeeId);
-      headerReq.input('MaNCC', sql.Int, supplierId);
-      headerReq.input('GhiChu', sql.NVarChar(255), note);
-
-      const headerInsert = await headerReq.query(`
-        INSERT INTO dbo.PhieuNhapKho (MaCN, MaNV, MaNCC, GhiChu)
-        OUTPUT INSERTED.MaPN
-        VALUES (@MaCN, @MaNV, @MaNCC, @GhiChu)
-      `);
+      const headerInsert = await new sql.Request(transaction)
+        .input('MaCN', sql.Int, branchId)
+        .input('MaNV', sql.Int, employeeId)
+        .input('MaNCC', sql.Int, supplierId)
+        .input('GhiChu', sql.NVarChar(255), note)
+        .query(`
+          INSERT INTO dbo.PhieuNhapKho (MaCN, MaNV, MaNCC, GhiChu)
+          OUTPUT INSERTED.MaPN
+          VALUES (@MaCN, @MaNV, @MaNCC, @GhiChu)
+        `);
       newMaPN = Number(headerInsert.recordset[0].MaPN);
 
       for (const item of validatedItems) {
-        const lineReq = new sql.Request(transaction);
-        lineReq.input('MaPN', sql.Int, newMaPN);
-        lineReq.input('MaNL', sql.Int, item.ingredientId);
-        lineReq.input('SoLuongNhap', sql.Decimal(12, 2), item.quantity);
-        lineReq.input('DonGiaNhap', sql.Decimal(12, 2), item.unitPrice);
-        await lineReq.query(`
-          INSERT INTO dbo.ChiTietPhieuNhap (MaPN, MaNL, SoLuongNhap, DonGiaNhap)
-          VALUES (@MaPN, @MaNL, @SoLuongNhap, @DonGiaNhap)
-        `);
+        await new sql.Request(transaction)
+          .input('MaPN', sql.Int, newMaPN)
+          .input('MaNL', sql.Int, item.ingredientId)
+          .input('SoLuongNhap', sql.Decimal(12, 2), item.quantity)
+          .input('DonGiaNhap', sql.Decimal(12, 2), item.unitPrice)
+          .query(`
+            INSERT INTO dbo.ChiTietPhieuNhap (MaPN, MaNL, SoLuongNhap, DonGiaNhap)
+            VALUES (@MaPN, @MaNL, @SoLuongNhap, @DonGiaNhap)
+          `);
       }
 
       await transaction.commit();
@@ -232,32 +243,35 @@ router.post(
         try {
           await transaction.rollback();
         } catch {
-          // ignore secondary rollback failure
+          // ignore
         }
       }
       throw err;
     }
 
-    // Đọc lại phiếu nhập từ DB sau khi Trigger đã chạy xong
-    const verifyReq = pool.request();
-    verifyReq.input('MaPN', sql.Int, newMaPN);
-    const headerRes = await verifyReq.query(`
-      SELECT pn.MaPN, pn.MaCN, cn.TenCN, pn.MaNV, nv.HoTen AS TenNV,
-             pn.MaNCC, ncc.TenNCC, pn.NgayNhap, pn.TongTienNhap, pn.GhiChu
-      FROM dbo.PhieuNhapKho pn
-      JOIN dbo.ChiNhanh cn ON pn.MaCN = cn.MaCN
-      JOIN dbo.NhanVien nv ON pn.MaNV = nv.MaNV
-      JOIN dbo.NhaCungCap ncc ON pn.MaNCC = ncc.MaNCC
-      WHERE pn.MaPN = @MaPN
-    `);
-    const linesRes = await verifyReq.query(`
-      SELECT ct.MaCTPN, ct.MaNL, nl.TenNL, nl.DonViTinh,
-             ct.SoLuongNhap, ct.DonGiaNhap, ct.ThanhTienNhap
-      FROM dbo.ChiTietPhieuNhap ct
-      JOIN dbo.NguyenLieu nl ON ct.MaNL = nl.MaNL
-      WHERE ct.MaPN = @MaPN
-      ORDER BY ct.MaCTPN
-    `);
+    const headerRes = await pool
+      .request()
+      .input('MaPN', sql.Int, newMaPN)
+      .query(`
+        SELECT pn.MaPN, pn.MaCN, cn.TenCN, pn.MaNV, nv.HoTen AS TenNV,
+               pn.MaNCC, ncc.TenNCC, pn.NgayNhap, pn.TongTienNhap, pn.GhiChu
+        FROM dbo.PhieuNhapKho pn
+        JOIN dbo.ChiNhanh cn ON pn.MaCN = cn.MaCN
+        JOIN dbo.NhanVien nv ON pn.MaNV = nv.MaNV
+        JOIN dbo.NhaCungCap ncc ON pn.MaNCC = ncc.MaNCC
+        WHERE pn.MaPN = @MaPN
+      `);
+    const linesRes = await pool
+      .request()
+      .input('MaPN', sql.Int, newMaPN)
+      .query(`
+        SELECT ct.MaCTPN, ct.MaNL, nl.TenNL, nl.DonViTinh,
+               ct.SoLuongNhap, ct.DonGiaNhap, ct.ThanhTienNhap
+        FROM dbo.ChiTietPhieuNhap ct
+        JOIN dbo.NguyenLieu nl ON ct.MaNL = nl.MaNL
+        WHERE ct.MaPN = @MaPN
+        ORDER BY ct.MaCTPN
+      `);
 
     const header = headerRes.recordset[0];
     res.status(201).json({

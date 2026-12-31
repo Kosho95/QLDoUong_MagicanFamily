@@ -2,6 +2,19 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.secret
+secrets.json
+
+# SQL Server backups & database files
+*.bak
+*.mdf
+*.ldf
+*.ndf
 
 # Dependencies
 node_modules/
@@ -10,17 +23,26 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Build output
+# Build output & temp
 dist/
 build/
 coverage/
+.vite/
+.tmp_*/
+
+# Office lock files
+~$*.docx
+~$*.xlsx
+~$*.pptx
 
 # IDE & OS
 .DS_Store
 Thumbs.db
+desktop.ini
 .vscode/
 .idea/
 
 # Agent local config & logs
 .agents/
 *.log
+*.tmp

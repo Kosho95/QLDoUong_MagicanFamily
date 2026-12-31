@@ -1,14 +1,22 @@
 import { Router } from 'express';
 import { getPool, sql } from '../config/db.js';
-import { asyncHandler, parsePositiveInt } from '../utils/errors.js';
+import { asyncHandler } from '../utils/errors.js';
+import {
+  requireAuth,
+  requireRole,
+  resolveScopedBranchId,
+} from '../middleware/auth.js';
 
 const router = Router();
 
+router.use(requireAuth, requireRole('Admin', 'QuanLy'));
+
 function applyDateBranchFilters(req, request, alias = 'hd') {
   const conditions = [`${alias}.TrangThaiHD = N'Hoàn thành'`];
+  const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
 
-  if (req.query.branchId !== undefined && req.query.branchId !== '') {
-    request.input('MaCN', sql.Int, parsePositiveInt(req.query.branchId, 'branchId'));
+  if (scopedBranchId !== null) {
+    request.input('MaCN', sql.Int, scopedBranchId);
     conditions.push(`${alias}.MaCN = @MaCN`);
   }
 
@@ -22,19 +30,27 @@ function applyDateBranchFilters(req, request, alias = 'hd') {
     conditions.push(`${alias}.ThoiGianLap < DATEADD(DAY, 1, CAST(@ToDate AS DATETIME2(0)))`);
   }
 
-  return `WHERE ${conditions.join(' AND ')}`;
+  return { where: `WHERE ${conditions.join(' AND ')}`, scopedBranchId };
 }
 
 router.get(
   '/date-range',
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
     const pool = await getPool();
-    const result = await pool.request().query(`
+    const request = pool.request();
+    let where = '';
+    if (scopedBranchId !== null) {
+      request.input('MaCN', sql.Int, scopedBranchId);
+      where = 'WHERE MaCN = @MaCN';
+    }
+    const result = await request.query(`
       SELECT
         CONVERT(VARCHAR(10), MIN(ThoiGianLap), 23) AS minDate,
         CONVERT(VARCHAR(10), MAX(ThoiGianLap), 23) AS maxDate,
         COUNT(*) AS totalOrders
       FROM dbo.HoaDon
+      ${where}
     `);
     res.json({ data: result.recordset[0] });
   })
@@ -45,15 +61,14 @@ router.get(
   asyncHandler(async (req, res) => {
     const pool = await getPool();
     const reqTotals = pool.request();
-    const whereTotals = applyDateBranchFilters(req, reqTotals, 'hd');
+    const { where: whereTotals } = applyDateBranchFilters(req, reqTotals, 'hd');
 
     const reqByBranch = pool.request();
-    const whereByBranch = applyDateBranchFilters(req, reqByBranch, 'hd');
+    const { scopedBranchId } = applyDateBranchFilters(req, reqByBranch, 'hd');
 
     const reqBySlot = pool.request();
-    const whereBySlot = applyDateBranchFilters(req, reqBySlot, 'hd');
+    const { where: whereBySlot } = applyDateBranchFilters(req, reqBySlot, 'hd');
 
-    const hasBranch = req.query.branchId !== undefined && String(req.query.branchId).trim() !== '';
     const hasFrom = Boolean(req.query.fromDate && String(req.query.fromDate).trim());
     const hasTo = Boolean(req.query.toDate && String(req.query.toDate).trim());
 
@@ -84,7 +99,7 @@ router.get(
           AND hd.TrangThaiHD = N'Hoàn thành'
           ${hasFrom ? 'AND hd.ThoiGianLap >= CAST(@FromDate AS DATETIME2(0))' : ''}
           ${hasTo ? 'AND hd.ThoiGianLap < DATEADD(DAY, 1, CAST(@ToDate AS DATETIME2(0)))' : ''}
-        ${hasBranch ? 'WHERE cn.MaCN = @MaCN' : ''}
+        ${scopedBranchId !== null ? 'WHERE cn.MaCN = @MaCN' : ''}
         GROUP BY cn.MaCN, cn.TenCN
         ORDER BY cn.MaCN
       `),
@@ -157,17 +172,21 @@ router.get(
 router.get(
   '/pivot-category-branch',
   asyncHandler(async (req, res) => {
+    const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
     const pool = await getPool();
-    const branchesRes = await pool.request().query(`
-      SELECT MaCN, TenCN FROM dbo.ChiNhanh ORDER BY MaCN
-    `);
+    const bReq = pool.request();
+    let bWhere = '';
+    if (scopedBranchId !== null) {
+      bReq.input('MaCN', sql.Int, scopedBranchId);
+      bWhere = 'WHERE MaCN = @MaCN';
+    }
+    const branchesRes = await bReq.query(`SELECT MaCN, TenCN FROM dbo.ChiNhanh ${bWhere} ORDER BY MaCN`);
     const branches = branchesRes.recordset;
 
     if (!branches.length) {
       return res.json({ branches: [], rows: [] });
     }
 
-    // Dựng danh sách cột PIVOT hoàn toàn từ ID số nguyên đọc trực tiếp từ DB (không từ user input)
     const idCols = branches.map((b) => `[${Number(b.MaCN)}]`).join(', ');
     const selectCols = branches
       .map((b) => `ISNULL([${Number(b.MaCN)}], 0) AS [CN_${Number(b.MaCN)}]`)
@@ -175,31 +194,20 @@ router.get(
     const sumCols = branches.map((b) => `ISNULL([${Number(b.MaCN)}], 0)`).join(' + ');
 
     const request = pool.request();
-    const where = applyDateBranchFilters(req, request, 'hd');
+    const { where } = applyDateBranchFilters(req, request, 'hd');
 
     const pivotRes = await request.query(`
       WITH Nguon AS (
-        SELECT
-          dm.MaDM,
-          dm.TenDM,
-          hd.MaCN,
-          ct.ThanhTien
+        SELECT dm.MaDM, dm.TenDM, hd.MaCN, ct.ThanhTien
         FROM dbo.HoaDon hd
         JOIN dbo.ChiTietHoaDon ct ON hd.MaHD = ct.MaHD
         JOIN dbo.DoUong du ON ct.MaDU = du.MaDU
         JOIN dbo.DanhMuc dm ON du.MaDM = dm.MaDM
         ${where}
       )
-      SELECT
-        MaDM,
-        TenDM,
-        ${selectCols},
-        (${sumCols}) AS TongCong
+      SELECT MaDM, TenDM, ${selectCols}, (${sumCols}) AS TongCong
       FROM Nguon
-      PIVOT (
-        SUM(ThanhTien)
-        FOR MaCN IN (${idCols})
-      ) AS pvt
+      PIVOT (SUM(ThanhTien) FOR MaCN IN (${idCols})) AS pvt
       ORDER BY TongCong DESC, MaDM
     `);
 
@@ -226,17 +234,13 @@ router.get(
     const limit = Math.min(20, Math.max(1, Number.parseInt(req.query.limit, 10) || 5));
     const pool = await getPool();
     const request = pool.request();
-    const where = applyDateBranchFilters(req, request, 'hd');
+    const { where } = applyDateBranchFilters(req, request, 'hd');
     request.input('TopLimit', sql.Int, limit);
 
     const result = await request.query(`
       WITH XepHang AS (
         SELECT
-          cn.MaCN,
-          cn.TenCN,
-          du.MaDU,
-          du.TenDU,
-          dm.TenDM,
+          cn.MaCN, cn.TenCN, du.MaDU, du.TenDU, dm.TenDM,
           SUM(ct.SoLuong) AS TongLyBanRa,
           SUM(ct.ThanhTien) AS DoanhThuMon,
           DENSE_RANK() OVER (
@@ -273,7 +277,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const pool = await getPool();
     const request = pool.request();
-    const where = applyDateBranchFilters(req, request, 'hd');
+    const { where } = applyDateBranchFilters(req, request, 'hd');
 
     const result = await request.query(`
       SELECT
@@ -308,7 +312,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const pool = await getPool();
     const request = pool.request();
-    const where = applyDateBranchFilters(req, request, 'hd');
+    const { where } = applyDateBranchFilters(req, request, 'hd');
 
     const result = await request.query(`
       SELECT

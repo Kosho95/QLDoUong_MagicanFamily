@@ -10,6 +10,7 @@ export class ApiError extends Error {
 
 async function request(path, options = {}) {
   const res = await fetch(path, {
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
@@ -50,6 +51,24 @@ function qs(params = {}) {
 export const api = {
   health: () => request('/api/health'),
 
+  // Auth
+  authMe: () => request('/api/auth/me'),
+  authLogin: (body) => request('/api/auth/login', { method: 'POST', body: JSON.stringify(body) }),
+  authRegister: (body) =>
+    request('/api/auth/register', { method: 'POST', body: JSON.stringify(body) }),
+  authLogout: () => request('/api/auth/logout', { method: 'POST' }),
+
+  // Accounts (Admin / QuanLy)
+  accounts: (params) => request(`/api/accounts${qs(params)}`),
+  unassignedStaff: (params) => request(`/api/accounts/unassigned-staff${qs(params)}`),
+  createAccount: (body) =>
+    request('/api/accounts', { method: 'POST', body: JSON.stringify(body) }),
+  toggleAccountStatus: (id, trangThai) =>
+    request(`/api/accounts/${id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ trangThai }),
+    }),
+
   // Catalog
   branches: () => request('/api/branches'),
   employees: (params) => request(`/api/employees${qs(params)}`),
@@ -69,6 +88,7 @@ export const api = {
   // Orders
   orders: (params) => request(`/api/orders${qs(params)}`),
   orderDetail: (id) => request(`/api/orders/${id}`),
+  lastDeliveryAddress: () => request('/api/orders/last-delivery-address'),
   createOrder: (body) =>
     request('/api/orders', {
       method: 'POST',
@@ -96,7 +116,7 @@ export const api = {
     }),
 
   // Reports
-  reportDateRange: () => request('/api/reports/date-range'),
+  reportDateRange: (params) => request(`/api/reports/date-range${qs(params)}`),
   reportSummary: (params) => request(`/api/reports/summary${qs(params)}`),
   reportPivot: (params) => request(`/api/reports/pivot-category-branch${qs(params)}`),
   reportTopDrinks: (params) => request(`/api/reports/top-drinks${qs(params)}`),

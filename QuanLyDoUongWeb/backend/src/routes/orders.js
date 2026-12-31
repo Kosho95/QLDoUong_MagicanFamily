@@ -7,10 +7,16 @@ import {
   parsePositiveInt,
 } from '../utils/errors.js';
 import { formatLocalDateTime } from '../utils/time.js';
+import {
+  requireAuth,
+  requireRole,
+  resolveScopedBranchId,
+} from '../middleware/auth.js';
 
 const router = Router();
 
 const ALLOWED_PAYMENT_METHODS = ['Tiền mặt', 'Chuyển khoản', 'Ví điện tử', 'Thẻ'];
+const ALLOWED_DELIVERY_TYPES = ['Tại quầy', 'Đến lấy', 'Giao hàng'];
 
 function safeParseJson(raw) {
   if (!raw) return null;
@@ -21,8 +27,106 @@ function safeParseJson(raw) {
   }
 }
 
+/**
+ * Tính phí giao hàng chuẩn ở Backend (TUYỆT ĐỐI không tin client):
+ * - Tại quầy / Đến lấy: 0đ
+ * - Giao hàng: < 100.000đ -> 20.000đ; 100.000đ..199.999đ -> 10.000đ; >= 200.000đ -> 0đ
+ */
+export function calculateShippingFee(hinhThucNhanHang, drinkSubtotal) {
+  if (hinhThucNhanHang !== 'Giao hàng') return 0;
+  if (drinkSubtotal >= 200000) return 0;
+  if (drinkSubtotal >= 100000) return 10000;
+  return 20000;
+}
+
+/**
+ * Validate giờ hẹn giao/nhận trong khung giờ mở cửa 07:00 – 22:00.
+ * Nhận chuỗi dạng "YYYY-MM-DDTHH:mm" hoặc "YYYY-MM-DD HH:mm:ss".
+ */
+function parseAndValidateScheduledTime(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const str = String(raw).trim();
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) {
+    throw new AppError(
+      400,
+      'INVALID_SCHEDULE_TIME',
+      'Định dạng thời gian hẹn không hợp lệ (cần YYYY-MM-DDTHH:mm).'
+    );
+  }
+
+  const [, y, m, d, hh, mm, ss = '00'] = match;
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  const hour = Number(hh);
+  const minute = Number(mm);
+  const second = Number(ss);
+
+  const dateObj = new Date(year, month - 1, day, hour, minute, second);
+  if (
+    Number.isNaN(dateObj.getTime()) ||
+    dateObj.getFullYear() !== year ||
+    dateObj.getMonth() !== month - 1 ||
+    dateObj.getDate() !== day
+  ) {
+    throw new AppError(400, 'INVALID_SCHEDULE_TIME', 'Ngày giờ hẹn không tồn tại.');
+  }
+
+  const totalMinutes = hour * 60 + minute;
+  // Khung giờ mở cửa: 07:00 (420) -> 22:00 (1320)
+  if (totalMinutes < 7 * 60 || totalMinutes > 22 * 60) {
+    throw new AppError(
+      400,
+      'OUT_OF_OPENING_HOURS',
+      'Giờ hẹn giao/nhận phải nằm trong khung giờ mở cửa từ 07:00 đến 22:00.'
+    );
+  }
+
+  return dateObj;
+}
+
+// Tự điền địa chỉ giao gần nhất của khách hàng đang đăng nhập
+router.get(
+  '/last-delivery-address',
+  requireAuth,
+  requireRole('KhachHang'),
+  asyncHandler(async (req, res) => {
+    const pool = await getPool();
+    const result = await pool
+      .request()
+      .input('MaKH', sql.Int, req.user.maKH)
+      .query(`
+        SELECT TOP 1
+          MaHD,
+          MaCN,
+          DiaChiGiaoHang,
+          SDTNguoiNhan,
+          GhiChuDonHang,
+          ThoiGianLap
+        FROM dbo.HoaDon
+        WHERE MaKH = @MaKH
+          AND HinhThucNhanHang = N'Giao hàng'
+          AND DiaChiGiaoHang IS NOT NULL
+          AND LEN(LTRIM(RTRIM(DiaChiGiaoHang))) > 0
+        ORDER BY MaHD DESC
+      `);
+
+    const row = result.recordset[0] || null;
+    res.json({
+      data: row
+        ? {
+            ...row,
+            ThoiGianLap: formatLocalDateTime(row.ThoiGianLap),
+          }
+        : null,
+    });
+  })
+);
+
 router.get(
   '/',
+  requireAuth,
   asyncHandler(async (req, res) => {
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 20));
@@ -32,9 +136,24 @@ router.get(
     const request = pool.request();
     const conditions = [];
 
-    if (req.query.branchId !== undefined && req.query.branchId !== '') {
-      request.input('MaCN', sql.Int, parsePositiveInt(req.query.branchId, 'branchId'));
-      conditions.push('hd.MaCN = @MaCN');
+    if (req.user.vaiTro === 'KhachHang') {
+      request.input('MaKHScope', sql.Int, req.user.maKH);
+      conditions.push('hd.MaKH = @MaKHScope');
+    } else {
+      const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
+      if (scopedBranchId !== null) {
+        request.input('MaCN', sql.Int, scopedBranchId);
+        conditions.push('hd.MaCN = @MaCN');
+      }
+    }
+
+    if (req.query.deliveryType && String(req.query.deliveryType).trim()) {
+      const dt = String(req.query.deliveryType).trim();
+      if (!ALLOWED_DELIVERY_TYPES.includes(dt)) {
+        throw new AppError(400, 'INVALID_DELIVERY_TYPE', 'Hình thức nhận hàng không hợp lệ.');
+      }
+      request.input('HinhThuc', sql.NVarChar(20), dt);
+      conditions.push('hd.HinhThucNhanHang = @HinhThuc');
     }
 
     if (req.query.orderId !== undefined && req.query.orderId !== '') {
@@ -44,7 +163,7 @@ router.get(
 
     if (req.query.phone && String(req.query.phone).trim()) {
       request.input('Phone', sql.VarChar(20), `%${String(req.query.phone).trim()}%`);
-      conditions.push('kh.SoDienThoai LIKE @Phone');
+      conditions.push('(kh.SoDienThoai LIKE @Phone OR hd.SDTNguoiNhan LIKE @Phone)');
     }
 
     if (req.query.fromDate && String(req.query.fromDate).trim()) {
@@ -82,6 +201,12 @@ router.get(
         hd.TongTien,
         hd.PhuongThucTT,
         hd.TrangThaiHD,
+        hd.HinhThucNhanHang,
+        hd.DiaChiGiaoHang,
+        hd.SDTNguoiNhan,
+        hd.PhiGiaoHang,
+        hd.GhiChuDonHang,
+        hd.ThoiGianHenLay,
         (SELECT SUM(ct.SoLuong) FROM dbo.ChiTietHoaDon ct WHERE ct.MaHD = hd.MaHD) AS TongSoLy,
         (SELECT COUNT(*) FROM dbo.ChiTietHoaDon ct WHERE ct.MaHD = hd.MaHD) AS SoDongMon
       FROM dbo.HoaDon hd
@@ -97,9 +222,11 @@ router.get(
     const data = listRes.recordset.map((r) => ({
       ...r,
       TongTien: Number(r.TongTien),
+      PhiGiaoHang: Number(r.PhiGiaoHang || 0),
       TongSoLy: Number(r.TongSoLy || 0),
       SoDongMon: Number(r.SoDongMon || 0),
       ThoiGianLap: formatLocalDateTime(r.ThoiGianLap),
+      ThoiGianHenLay: formatLocalDateTime(r.ThoiGianHenLay),
     }));
 
     res.json({
@@ -116,6 +243,7 @@ router.get(
 
 router.get(
   '/:id',
+  requireAuth,
   asyncHandler(async (req, res) => {
     const orderId = parsePositiveInt(req.params.id, 'MaHD');
     const pool = await getPool();
@@ -138,7 +266,13 @@ router.get(
         hd.ThoiGianLap,
         hd.TongTien,
         hd.PhuongThucTT,
-        hd.TrangThaiHD
+        hd.TrangThaiHD,
+        hd.HinhThucNhanHang,
+        hd.DiaChiGiaoHang,
+        hd.SDTNguoiNhan,
+        hd.PhiGiaoHang,
+        hd.GhiChuDonHang,
+        hd.ThoiGianHenLay
       FROM dbo.HoaDon hd
       JOIN dbo.ChiNhanh cn ON hd.MaCN = cn.MaCN
       JOIN dbo.NhanVien nv ON hd.MaNV = nv.MaNV
@@ -148,6 +282,17 @@ router.get(
 
     if (!headerRes.recordset.length) {
       throw new AppError(404, 'ORDER_NOT_FOUND', 'Không tìm thấy hóa đơn.');
+    }
+
+    const header = headerRes.recordset[0];
+    if (req.user.vaiTro === 'KhachHang' && Number(header.MaKH) !== Number(req.user.maKH)) {
+      throw new AppError(403, 'FORBIDDEN', 'Bạn chỉ được xem hóa đơn của chính mình.');
+    }
+    if (
+      (req.user.vaiTro === 'NhanVien' || req.user.vaiTro === 'QuanLy') &&
+      Number(header.MaCN) !== Number(req.user.maCN)
+    ) {
+      throw new AppError(403, 'FORBIDDEN_BRANCH', 'Bạn không có quyền xem hóa đơn chi nhánh khác.');
     }
 
     const itemsRes = await request.query(`
@@ -169,12 +314,13 @@ router.get(
       ORDER BY ct.MaCTHD
     `);
 
-    const header = headerRes.recordset[0];
     res.json({
       data: {
         ...header,
         TongTien: Number(header.TongTien),
+        PhiGiaoHang: Number(header.PhiGiaoHang || 0),
         ThoiGianLap: formatLocalDateTime(header.ThoiGianLap),
+        ThoiGianHenLay: formatLocalDateTime(header.ThoiGianHenLay),
         items: itemsRes.recordset.map((item) => ({
           ...item,
           DonGiaCoBan: Number(item.DonGiaCoBan),
@@ -189,14 +335,10 @@ router.get(
 
 router.post(
   '/',
+  requireAuth,
   asyncHandler(async (req, res) => {
     const body = req.body ?? {};
-    const branchId = parsePositiveInt(body.branchId, 'branchId');
-    const employeeId = parsePositiveInt(body.employeeId, 'employeeId');
-    const customerId =
-      body.customerId === null || body.customerId === undefined || body.customerId === ''
-        ? null
-        : parsePositiveInt(body.customerId, 'customerId');
+    const pool = await getPool();
 
     const paymentMethod = String(body.paymentMethod ?? '').trim();
     if (!ALLOWED_PAYMENT_METHODS.includes(paymentMethod)) {
@@ -207,31 +349,101 @@ router.post(
       );
     }
 
-    // Chặn mảng rỗng / NULL (SP_TaoDonBanHang gốc dùng ISJSON = 0 nên sẽ lọt NULL)
     if (!Array.isArray(body.items) || body.items.length === 0) {
       throw new AppError(400, 'EMPTY_ITEMS', 'Đơn hàng phải có ít nhất 1 món.');
     }
 
-    const pool = await getPool();
+    // Xác định branchId, employeeId, customerId, hinhThucNhanHang theo vai trò JWT (chống giả mạo)
+    let branchId;
+    let employeeId;
+    let customerId;
+    let hinhThucNhanHang = String(body.hinhThucNhanHang ?? 'Tại quầy').trim();
+
+    if (!ALLOWED_DELIVERY_TYPES.includes(hinhThucNhanHang)) {
+      throw new AppError(
+        400,
+        'INVALID_DELIVERY_TYPE',
+        `Hình thức nhận hàng chỉ gồm: ${ALLOWED_DELIVERY_TYPES.join(', ')}.`
+      );
+    }
+
+    if (req.user.vaiTro === 'KhachHang') {
+      if (hinhThucNhanHang === 'Tại quầy') {
+        throw new AppError(
+          400,
+          'INVALID_DELIVERY_TYPE',
+          'Khách hàng đặt trực tuyến vui lòng chọn "Đến lấy" hoặc "Giao hàng".'
+        );
+      }
+      branchId = parsePositiveInt(body.branchId, 'branchId');
+      // BẮT BUỘC lấy MaKH từ JWT, tuyệt đối không tin customerId từ body
+      customerId = req.user.maKH;
+
+      // Tự gán nhân viên tiếp nhận thuộc đúng chi nhánh đã chọn
+      const autoEmpRes = await pool
+        .request()
+        .input('MaCN', sql.Int, branchId)
+        .query(`
+          SELECT TOP 1 MaNV
+          FROM dbo.NhanVien
+          WHERE MaCN = @MaCN
+          ORDER BY CASE ViTri WHEN N'Thu ngân' THEN 1 WHEN N'Quản lý' THEN 2 ELSE 3 END, MaNV
+        `);
+      if (!autoEmpRes.recordset.length) {
+        throw new AppError(400, 'NO_BRANCH_STAFF', 'Chi nhánh chưa có nhân viên tiếp nhận đơn.');
+      }
+      employeeId = Number(autoEmpRes.recordset[0].MaNV);
+    } else {
+      // NhanVien / QuanLy / Admin
+      const scopedBranch = resolveScopedBranchId(req.user, body.branchId);
+      branchId = scopedBranch ?? parsePositiveInt(body.branchId, 'branchId');
+      employeeId =
+        req.user.vaiTro === 'NhanVien'
+          ? req.user.maNV
+          : parsePositiveInt(body.employeeId ?? req.user.maNV, 'employeeId');
+      customerId =
+        body.customerId === null || body.customerId === undefined || body.customerId === ''
+          ? null
+          : parsePositiveInt(body.customerId, 'customerId');
+    }
+
+    const diaChiGiaoHang = body.diaChiGiaoHang ? String(body.diaChiGiaoHang).trim().slice(0, 255) : null;
+    const sdtNguoiNhan = body.sdtNguoiNhan ? String(body.sdtNguoiNhan).trim().slice(0, 15) : null;
+    const ghiChuDonHang = body.ghiChuDonHang ? String(body.ghiChuDonHang).trim().slice(0, 255) : null;
+    const thoiGianHenLay = parseAndValidateScheduledTime(body.thoiGianHenLay);
+
+    // Nếu là Giao hàng -> bắt buộc có địa chỉ và SĐT người nhận (khớp CK_HoaDon_ThongTinGiao)
+    if (hinhThucNhanHang === 'Giao hàng') {
+      if (!diaChiGiaoHang || !sdtNguoiNhan) {
+        throw new AppError(
+          400,
+          'MISSING_DELIVERY_INFO',
+          'Đơn Giao hàng bắt buộc nhập đầy đủ Địa chỉ giao hàng và Số điện thoại người nhận (CK_HoaDon_ThongTinGiao).'
+        );
+      }
+      if (!/^[0-9+\-\s]{8,15}$/.test(sdtNguoiNhan)) {
+        throw new AppError(400, 'INVALID_PHONE', 'Số điện thoại người nhận không hợp lệ (8–15 chữ số).');
+      }
+    }
 
     // Kiểm tra ChiNhanh & NhanVien (chặn nhân viên sai chi nhánh)
-    const contextReq = pool.request();
-    contextReq.input('MaCN', sql.Int, branchId);
-    contextReq.input('MaNV', sql.Int, employeeId);
+    const [branchRes, empRes] = await Promise.all([
+      pool
+        .request()
+        .input('MaCN', sql.Int, branchId)
+        .query('SELECT MaCN, TenCN, TrangThai FROM dbo.ChiNhanh WHERE MaCN = @MaCN'),
+      pool
+        .request()
+        .input('MaNV', sql.Int, employeeId)
+        .query('SELECT MaNV, MaCN, HoTen, ViTri FROM dbo.NhanVien WHERE MaNV = @MaNV'),
+    ]);
 
-    const branchRes = await contextReq.query(
-      'SELECT MaCN, TenCN, TrangThai FROM dbo.ChiNhanh WHERE MaCN = @MaCN'
-    );
     if (!branchRes.recordset.length) {
       throw new AppError(404, 'BRANCH_NOT_FOUND', 'Chi nhánh không tồn tại.');
     }
     if (!branchRes.recordset[0].TrangThai) {
       throw new AppError(400, 'BRANCH_INACTIVE', 'Chi nhánh này đang tạm ngưng hoạt động.');
     }
-
-    const empRes = await contextReq.query(
-      'SELECT MaNV, MaCN, HoTen, ViTri FROM dbo.NhanVien WHERE MaNV = @MaNV'
-    );
     if (!empRes.recordset.length) {
       throw new AppError(404, 'EMPLOYEE_NOT_FOUND', 'Nhân viên không tồn tại.');
     }
@@ -243,14 +455,12 @@ router.post(
       );
     }
 
-    // Kiểm tra khách hàng (nếu không phải khách vãng lai)
     let pointsBefore = null;
     if (customerId !== null) {
-      const custReq = pool.request();
-      custReq.input('MaKH', sql.Int, customerId);
-      const custRes = await custReq.query(
-        'SELECT MaKH, HoTen, DiemTichLuy, HangThanhVien FROM dbo.KhachHang WHERE MaKH = @MaKH'
-      );
+      const custRes = await pool
+        .request()
+        .input('MaKH', sql.Int, customerId)
+        .query('SELECT MaKH, HoTen, DiemTichLuy, HangThanhVien FROM dbo.KhachHang WHERE MaKH = @MaKH');
       if (!custRes.recordset.length) {
         throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Không tìm thấy khách hàng thành viên.');
       }
@@ -260,9 +470,7 @@ router.post(
     // Tải bảng giá chuẩn từ DB (TUYỆT ĐỐI không tin giá từ Frontend!)
     const [drinksRes, optionsRes] = await Promise.all([
       pool.request().query('SELECT MaDU, TenDU, GiaCoBan, TrangThaiBan FROM dbo.DoUong'),
-      pool
-        .request()
-        .query('SELECT LoaiTuyChon, TenTuyChon, GiaCongThem FROM dbo.TuyChonPhaChe'),
+      pool.request().query('SELECT LoaiTuyChon, TenTuyChon, GiaCongThem FROM dbo.TuyChonPhaChe'),
     ]);
 
     const drinkMap = new Map(drinksRes.recordset.map((d) => [Number(d.MaDU), d]));
@@ -270,6 +478,7 @@ router.post(
       optionsRes.recordset.map((o) => [`${o.LoaiTuyChon}::${o.TenTuyChon}`, o])
     );
 
+    let drinkSubtotal = 0;
     const trustedItems = body.items.map((rawItem, idx) => {
       const drinkId = parsePositiveInt(rawItem?.drinkId ?? rawItem?.MaDU, `items[${idx}].drinkId`);
       const quantity = parsePositiveInt(
@@ -282,11 +491,7 @@ router.post(
         throw new AppError(404, 'DRINK_NOT_FOUND', `Món #${drinkId} không tồn tại.`);
       }
       if (!drink.TrangThaiBan) {
-        throw new AppError(
-          400,
-          'DRINK_UNAVAILABLE',
-          `Món "${drink.TenDU}" hiện đang tạm ngưng bán.`
-        );
+        throw new AppError(400, 'DRINK_UNAVAILABLE', `Món "${drink.TenDU}" hiện đang tạm ngưng bán.`);
       }
 
       const rawOpt = rawItem?.options ?? rawItem?.TuyChon ?? {};
@@ -306,15 +511,9 @@ router.post(
       const sugarRow = optionMap.get(`Đường::${sugarName}`);
       const iceRow = optionMap.get(`Đá::${iceName}`);
 
-      if (!sizeRow) {
-        throw new AppError(400, 'INVALID_OPTION', `Size "${sizeName}" không hợp lệ.`);
-      }
-      if (!sugarRow) {
-        throw new AppError(400, 'INVALID_OPTION', `Mức đường "${sugarName}" không hợp lệ.`);
-      }
-      if (!iceRow) {
-        throw new AppError(400, 'INVALID_OPTION', `Mức đá "${iceName}" không hợp lệ.`);
-      }
+      if (!sizeRow) throw new AppError(400, 'INVALID_OPTION', `Size "${sizeName}" không hợp lệ.`);
+      if (!sugarRow) throw new AppError(400, 'INVALID_OPTION', `Mức đường "${sugarName}" không hợp lệ.`);
+      if (!iceRow) throw new AppError(400, 'INVALID_OPTION', `Mức đá "${iceName}" không hợp lệ.`);
 
       const rawToppings = Array.isArray(rawOpt.topping ?? rawOpt.toppings)
         ? rawOpt.topping ?? rawOpt.toppings
@@ -322,6 +521,7 @@ router.post(
 
       const seenToppings = new Set();
       const trustedToppings = [];
+      let toppingExtra = 0;
       for (const tp of rawToppings) {
         const tpName = typeof tp === 'string' ? tp.trim() : String(tp?.ten ?? '').trim();
         if (!tpName || seenToppings.has(tpName)) continue;
@@ -330,11 +530,13 @@ router.post(
           throw new AppError(400, 'INVALID_OPTION', `Topping "${tpName}" không hợp lệ.`);
         }
         seenToppings.add(tpName);
-        trustedToppings.push({
-          ten: tpRow.TenTuyChon,
-          gia: Number(tpRow.GiaCongThem),
-        });
+        const tpPrice = Number(tpRow.GiaCongThem);
+        toppingExtra += tpPrice;
+        trustedToppings.push({ ten: tpRow.TenTuyChon, gia: tpPrice });
       }
+
+      const unitPrice = Number(drink.GiaCoBan) + Number(sizeRow.GiaCongThem) + toppingExtra;
+      drinkSubtotal += unitPrice * quantity;
 
       return {
         MaDU: drinkId,
@@ -348,6 +550,8 @@ router.post(
       };
     });
 
+    // Tính phí giao hàng chuẩn phía server (bỏ qua mọi giá trị phiGiaoHang client gửi)
+    const serverShippingFee = calculateShippingFee(hinhThucNhanHang, drinkSubtotal);
     const jsonPayload = JSON.stringify(trustedItems);
 
     let spResult;
@@ -358,6 +562,12 @@ router.post(
       spReq.input('MaKH', sql.Int, customerId);
       spReq.input('PhuongThucTT', sql.NVarChar(30), paymentMethod);
       spReq.input('DanhSachMonJSON', sql.NVarChar(sql.MAX), jsonPayload);
+      spReq.input('HinhThucNhanHang', sql.NVarChar(20), hinhThucNhanHang);
+      spReq.input('DiaChiGiaoHang', sql.NVarChar(255), hinhThucNhanHang === 'Giao hàng' ? diaChiGiaoHang : null);
+      spReq.input('SDTNguoiNhan', sql.VarChar(15), hinhThucNhanHang === 'Giao hàng' ? sdtNguoiNhan : null);
+      spReq.input('PhiGiaoHang', sql.Decimal(10, 2), serverShippingFee);
+      spReq.input('GhiChuDonHang', sql.NVarChar(255), ghiChuDonHang);
+      spReq.input('ThoiGianHenLay', sql.DateTime2(0), thoiGianHenLay);
       spResult = await spReq.execute('dbo.SP_TaoDonBanHang');
     } catch (err) {
       const sqlInfo = extractSqlErrorInfo(err);
@@ -373,16 +583,16 @@ router.post(
     const createdRow = spResult.recordset?.[0];
     const newOrderId = Number(createdRow?.MaHoaDonMoi);
 
-    // Đọc lại biên lai chính thức từ SQL Server để trả về UI
-    const verifyReq = pool.request();
-    verifyReq.input('MaHD', sql.Int, newOrderId);
-
+    // Đọc lại biên lai chính thức từ SQL Server
+    const verifyReq = pool.request().input('MaHD', sql.Int, newOrderId);
     const headerRes = await verifyReq.query(`
       SELECT
         hd.MaHD, hd.MaCN, cn.TenCN, hd.MaNV, nv.HoTen AS TenNV,
         hd.MaKH, kh.HoTen AS TenKH, kh.SoDienThoai AS SdtKH,
         kh.DiemTichLuy AS DiemHienTai, kh.HangThanhVien,
-        hd.ThoiGianLap, hd.TongTien, hd.PhuongThucTT, hd.TrangThaiHD
+        hd.ThoiGianLap, hd.TongTien, hd.PhuongThucTT, hd.TrangThaiHD,
+        hd.HinhThucNhanHang, hd.DiaChiGiaoHang, hd.SDTNguoiNhan,
+        hd.PhiGiaoHang, hd.GhiChuDonHang, hd.ThoiGianHenLay
       FROM dbo.HoaDon hd
       JOIN dbo.ChiNhanh cn ON hd.MaCN = cn.MaCN
       JOIN dbo.NhanVien nv ON hd.MaNV = nv.MaNV
@@ -390,20 +600,24 @@ router.post(
       WHERE hd.MaHD = @MaHD
     `);
 
-    const itemsRes = await verifyReq.query(`
-      SELECT
-        ct.MaCTHD, ct.MaDU, du.TenDU, ct.SoLuong,
-        ct.DonGiaCoBan, ct.TuyChonJSON, ct.TienTuyChon, ct.ThanhTien
-      FROM dbo.ChiTietHoaDon ct
-      JOIN dbo.DoUong du ON ct.MaDU = du.MaDU
-      WHERE ct.MaHD = @MaHD
-      ORDER BY ct.MaCTHD
-    `);
+    const itemsRes = await pool
+      .request()
+      .input('MaHD', sql.Int, newOrderId)
+      .query(`
+        SELECT
+          ct.MaCTHD, ct.MaDU, du.TenDU, ct.SoLuong,
+          ct.DonGiaCoBan, ct.TuyChonJSON, ct.TienTuyChon, ct.ThanhTien
+        FROM dbo.ChiTietHoaDon ct
+        JOIN dbo.DoUong du ON ct.MaDU = du.MaDU
+        WHERE ct.MaHD = @MaHD
+        ORDER BY ct.MaCTHD
+      `);
 
     const header = headerRes.recordset[0];
-    const pointsAfter = header?.DiemHienTai !== null && header?.DiemHienTai !== undefined
-      ? Number(header.DiemHienTai)
-      : null;
+    const pointsAfter =
+      header?.DiemHienTai !== null && header?.DiemHienTai !== undefined
+        ? Number(header.DiemHienTai)
+        : null;
 
     res.status(201).json({
       message: createdRow?.ThongBao || 'Bán hàng thành công!',
@@ -411,7 +625,9 @@ router.post(
       data: {
         ...header,
         TongTien: Number(header.TongTien),
+        PhiGiaoHang: Number(header.PhiGiaoHang || 0),
         ThoiGianLap: formatLocalDateTime(header.ThoiGianLap),
+        ThoiGianHenLay: formatLocalDateTime(header.ThoiGianHenLay),
         pointsBefore,
         pointsEarned:
           pointsBefore !== null && pointsAfter !== null ? pointsAfter - pointsBefore : 0,

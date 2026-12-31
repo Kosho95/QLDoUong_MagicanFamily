@@ -1,0 +1,52 @@
+# Environment variables & secrets (TUYỆT ĐỐI KHÔNG COMMIT)
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.secret
+secrets.json
+
+# SQL Server backups & database files
+*.bak
+*.mdf
+*.ldf
+*.ndf
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output & caches
+dist/
+build/
+coverage/
+.vite/
+.tmp_*/
+
+# Logs & temp files
+*.log
+*.tmp
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Microsoft Office temporary lock files
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
+# IDE, OS & local agent configs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.agents/

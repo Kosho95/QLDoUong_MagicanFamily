@@ -7,9 +7,15 @@ import {
   parsePositiveInt,
 } from '../utils/errors.js';
 import { utcToVietnamDate } from '../utils/time.js';
+import {
+  requireAuth,
+  requireRole,
+  resolveScopedBranchId,
+} from '../middleware/auth.js';
 
 const router = Router();
 
+// Public catalog endpoints (khách hàng & khách xem thực đơn)
 router.get(
   '/branches',
   asyncHandler(async (_req, res) => {
@@ -23,27 +29,39 @@ router.get(
   })
 );
 
+// Danh sách nhân viên: chỉ nội bộ; QuanLy & NhanVien bị khóa đúng chi nhánh mình
 router.get(
   '/employees',
+  requireAuth,
+  requireRole('Admin', 'QuanLy', 'NhanVien'),
   asyncHandler(async (req, res) => {
+    const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
     const pool = await getPool();
     const request = pool.request();
     let where = '';
 
-    if (req.query.branchId !== undefined && req.query.branchId !== '') {
-      const branchId = parsePositiveInt(req.query.branchId, 'branchId');
-      request.input('MaCN', sql.Int, branchId);
+    if (scopedBranchId !== null) {
+      request.input('MaCN', sql.Int, scopedBranchId);
       where = 'WHERE nv.MaCN = @MaCN';
     }
 
     const result = await request.query(`
-      SELECT nv.MaNV, nv.MaCN, cn.TenCN, nv.HoTen, nv.ViTri, nv.CaLamViec, nv.LuongCoBan
+      SELECT
+        nv.MaNV, nv.MaCN, cn.TenCN, nv.HoTen, nv.ViTri, nv.CaLamViec, nv.LuongCoBan,
+        tk.MaTK, tk.TenDangNhap, tk.VaiTro AS VaiTroTK, tk.TrangThai AS TrangThaiTK
       FROM dbo.NhanVien nv
       JOIN dbo.ChiNhanh cn ON nv.MaCN = cn.MaCN
+      LEFT JOIN dbo.TaiKhoan tk ON tk.MaNV = nv.MaNV
       ${where}
       ORDER BY nv.MaCN, nv.MaNV
     `);
-    res.json({ data: result.recordset });
+    res.json({
+      data: result.recordset.map((r) => ({
+        ...r,
+        LuongCoBan: Number(r.LuongCoBan),
+        TrangThaiTK: r.TrangThaiTK === null ? null : Boolean(r.TrangThaiTK),
+      })),
+    });
   })
 );
 
@@ -108,6 +126,8 @@ router.get(
 
     const data = result.recordset.map((row) => ({
       ...row,
+      GiaCoBan: Number(row.GiaCoBan),
+      TrangThaiBan: Boolean(row.TrangThaiBan),
       ValidFromInfo: utcToVietnamDate(row.ValidFrom),
       ValidToInfo: utcToVietnamDate(row.ValidTo),
     }));
@@ -153,8 +173,11 @@ router.get(
   })
 );
 
+// Lịch sử giá Temporal: Admin & QuanLy xem; chỉ Admin được sửa giá/trạng thái toàn chuỗi
 router.get(
   '/drinks/:id/history',
+  requireAuth,
+  requireRole('Admin', 'QuanLy'),
   asyncHandler(async (req, res) => {
     const drinkId = parsePositiveInt(req.params.id, 'MaDU');
     const pool = await getPool();
@@ -183,7 +206,6 @@ router.get(
       throw new AppError(404, 'DRINK_NOT_FOUND', 'Không tìm thấy lịch sử cho đồ uống này.');
     }
 
-    // Đồng thời kiểm tra khoảng giá thực tế đã ghi nhận trong ChiTietHoaDon (snapshot)
     const snapshotRes = await request.query(`
       SELECT
         DonGiaCoBan,
@@ -219,6 +241,8 @@ router.get(
 
 router.patch(
   '/drinks/:id',
+  requireAuth,
+  requireRole('Admin'),
   asyncHandler(async (req, res) => {
     const drinkId = parsePositiveInt(req.params.id, 'MaDU');
     const { giaCoBan, trangThaiBan } = req.body ?? {};
@@ -317,6 +341,8 @@ router.get(
 
 router.get(
   '/ingredients',
+  requireAuth,
+  requireRole('Admin', 'QuanLy', 'NhanVien'),
   asyncHandler(async (_req, res) => {
     const pool = await getPool();
     const result = await pool.request().query(`
@@ -330,6 +356,8 @@ router.get(
 
 router.get(
   '/suppliers',
+  requireAuth,
+  requireRole('Admin', 'QuanLy'),
   asyncHandler(async (_req, res) => {
     const pool = await getPool();
     const result = await pool.request().query(`

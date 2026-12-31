@@ -1,89 +1,73 @@
 # Quản Lý Đồ Uống & Quầy Pha Chế (`QuanLyDoUongWeb`)
 
-Ứng dụng Web fullstack (React 18 + Vite + Tailwind CSS / Node.js + Express + `mssql`) kết nối trực tiếp vào SQL Server database **`QuanLyDoUongDB`**. Không sử dụng dữ liệu giả (mock) và không thay thế DB bằng `localStorage`.
+Ứng dụng Web fullstack (React 18 + Vite + Tailwind CSS + React Router / Node.js + Express + `mssql` + `bcryptjs` + `JWT HttpOnly Cookie`) kết nối trực tiếp vào SQL Server database **`QuanLyDoUongDB`**. Không dùng dữ liệu giả (mock) và không lưu thay thế DB trong `localStorage`.
 
-## 0. Chuẩn bị Database trên SQL Server (dành cho người mới clone từ GitHub)
+## 0. Chuẩn bị Database & Chạy Migration SQL (An toàn, không mất 12.000+ HĐ)
 
-Nếu trên máy chưa có sẵn `QuanLyDoUongDB`:
+1. Nếu trên máy chưa có `QuanLyDoUongDB`, chạy `QuanLyDoUongDB.sql` và `02_DuLieuMauQLDouong.sql`, rồi bật **TCP/IP cổng `1433`** trong `SQLServerManager16.msc` và Restart `SQL Server (MSSQLSERVER)`.
+2. Duyệt và chạy lần lượt 2 file migration trong thư mục `migrations/` (không chạy `DROP DATABASE`, có thể chạy lại an toàn):
+   - **`migrations/02_auth_and_delivery.sql`**: đảm bảo bảng `dbo.TaiKhoan`, bổ sung cột `ThoiGianHenLay`, ràng buộc `CK_HoaDon_PhiGiaoHang`, `CK_HoaDon_ThongTinGiao`, index tra cứu địa chỉ gần nhất và cập nhật `dbo.SP_TaoDonBanHang` (tương thích ngược).
+   - **`migrations/03_seed_accounts.sql`**: tạo sẵn tài khoản mẫu cho 4 vai trò với mật khẩu đã băm `bcrypt` (10 rounds).
 
-1. Mở SSMS (hoặc `sqlcmd`) và chạy lần lượt 2 file SQL ở thư mục gốc repository:
-   - `QuanLyDoUongDB.sql` (tạo database, 14 bảng + `DoUong_History`, Trigger và Stored Procedure)
-   - `02_DuLieuMauQLDouong.sql` (nạp dữ liệu mẫu & 12.000 hóa đơn)
-2. Bật **TCP/IP cổng `1433`** để Backend Node.js (`mssql`) kết nối được:
-   - Nhấn `Win + R` → gõ `SQLServerManager16.msc` (hoặc `SQLServerManager15.msc`) → **SQL Server Network Configuration** → **Protocols for MSSQLSERVER** → **Enable TCP/IP**.
-   - Trong tab **IP Addresses** → mục **IPAll**: đặt **TCP Port** = `1433` (để trống **TCP Dynamic Ports**).
-   - Vào **SQL Server Services** → **Restart** dịch vụ `SQL Server (MSSQLSERVER)`.
+```powershell
+sqlcmd -S KOSHO -U sa -P <mat_khau_cua_ban> -d QuanLyDoUongDB -C -I -f 65001 -b -i QuanLyDoUongWeb\migrations\02_auth_and_delivery.sql
+sqlcmd -S KOSHO -U sa -P <mat_khau_cua_ban> -d QuanLyDoUongDB -C -I -f 65001 -b -i QuanLyDoUongWeb\migrations\03_seed_accounts.sql
+```
 
-## 1. Cấu hình môi trường `.env`
-
-Sao chép file mẫu và tự điền thông tin đăng nhập SQL Server trên máy của bạn (không commit `.env` lên Git):
+## 1. Cấu hình môi trường `backend/.env`
 
 ```powershell
 cd QuanLyDoUongWeb/backend
 Copy-Item .env.example .env
 ```
 
-Nội dung `backend/.env`:
-
-- **Default instance (`MSSQLSERVER`):** giữ `DB_INSTANCE=` trống, `DB_PORT=1433`, `DB_SERVER=localhost`
-- **Named instance (`MSSQL$SQLEXPRESS`):** đặt `DB_INSTANCE=SQLEXPRESS` và để trống `DB_PORT=`
-- Điền `DB_USER` và `DB_PASSWORD` của SQL Server (đảm bảo TCP/IP và SQL Server Authentication đã bật).
-- `DB_NAME=QuanLyDoUongDB`, `DB_TRUST_CERT=true`, `PORT=5000`.
+Điền `DB_SERVER`, `DB_PORT` (hoặc `DB_INSTANCE`), `DB_NAME=QuanLyDoUongDB`, `DB_USER`, `DB_PASSWORD` và **`JWT_SECRET`** (chuỗi bí mật dài tối thiểu 32 ký tự). Tuyệt đối không commit `.env` lên Git.
 
 ## 2. Cài đặt & Chạy ứng dụng
 
-### Backend (cổng `5000`)
-
 ```powershell
+# Terminal 1 — Backend (http://localhost:5000)
 cd QuanLyDoUongWeb/backend
 npm install
 npm run dev
-```
 
-Kiểm tra kết nối DB tại: `http://localhost:5000/api/health`
-
-### Frontend (cổng `5173`)
-
-```powershell
+# Terminal 2 — Frontend (http://localhost:5173)
 cd QuanLyDoUongWeb/frontend
 npm install
 npm run dev
 ```
 
-Mở trình duyệt tại: `http://localhost:5173`
+## 3. Tài khoản Demo 4 Vai trò (RBAC) & Cổng đăng nhập
 
-> **Lưu ý build production:** `npm run build` trong thư mục `frontend/`.
+| Vai trò | Tên đăng nhập | Mật khẩu demo | Cổng đăng nhập | Trang sau khi vào |
+| :--- | :--- | :--- | :--- | :--- |
+| **Khách hàng** | `khach1` | `Customer@123` | `/login` (hoặc đăng ký `/register`) | `/` (Đặt nước • Đến lấy / Giao hàng) |
+| **Nhân viên** | `nhanvien1` | `Staff@123` | `/staff/login` | `/pos` (POS CN1 • Hàng đợi online • Kho CN1) |
+| **Quản lý CN1** | `quanly1` | `Manager@123` | `/staff/login` | `/manager` (Nhân sự/TK CN1 • Nhập kho CN1 • Báo cáo CN1) |
+| **Quản lý CN2** | `quanly2` | `Manager@123` | `/staff/login` | `/manager` (Chỉ phạm vi Chi nhánh 2) |
+| **Admin** | `admin` | `Admin@123` | `/staff/login` | `/admin` (Toàn chuỗi • Menu Temporal • Tài khoản • Báo cáo) |
 
-## 3. Kiểm thử tự động 5 luồng nghiệp vụ
+## 4. Kiểm thử tự động (RBAC, Bảo mật & Đa hình thức giao hàng)
 
-Sau khi Backend đang chạy và đã kết nối `QuanLyDoUongDB`:
+Sau khi đã chạy 2 file migration và khởi động Backend tại `http://localhost:5000`:
 
 ```powershell
-# Chế độ an toàn (chỉ đọc + kiểm thử ROLLBACK lỗi 50003 + báo cáo PIVOT/DENSE_RANK/OPENJSON/Temporal)
-node QuanLyDoUongWeb/scripts/verify-api.mjs
-
-# Chế độ đầy đủ (chạy thêm Luồng 1, 2 chống gian lận giá 0đ, và Luồng 4 nhập kho thật)
-node QuanLyDoUongWeb/scripts/verify-api.mjs --commit-writes
+node QuanLyDoUongWeb/scripts/verify-auth-delivery.mjs
 ```
 
-## 4. Các chốt kiểm soát bảo mật & toàn vẹn dữ liệu
+Script sẽ xác minh tự động:
+1. Chặn đăng ký leo thang đặc quyền (`VaiTro = Admin` → `403`).
+2. Đăng ký `KhachHang` mới (Transaction `KhachHang` + `TaiKhoan` băm `bcrypt` + `JWT HttpOnly Cookie`).
+3. Chặn giờ hẹn ngoài `07:00–22:00` (`400`), chặn đơn `Giao hàng` thiếu địa chỉ/SĐT (`CK_HoaDon_ThongTinGiao`).
+4. Đặt đơn `Giao hàng` (chứng minh phí ship tự tính ở Backend: `<100k = 20k`, `100k–<200k = 10k`, `>=200k = 0đ`; `MaKH` luôn lấy từ JWT) & nút **"Dùng địa chỉ đơn trước"** (`GET /api/orders/last-delivery-address`).
+5. Đặt đơn `Đến lấy` (`PhiGiaoHang = 0đ`).
+6. RBAC: `KhachHang` và `NhanVien` gọi `/api/accounts` → `403 Forbidden`.
+7. Scope Guard: `QuanLy` CN1 gọi nhân viên/nhập kho CN2 → `403 FORBIDDEN_BRANCH`.
+8. Khóa tài khoản (`TrangThai = 0`) → không thể đăng nhập tiếp (`403 ACCOUNT_LOCKED`).
 
-- 100% truy vấn SQL dùng parameterized queries (`request.input(...)`), tuyệt đối không nối chuỗi SQL từ input người dùng.
-- `POST /api/orders` **không tin giá từ Frontend**: tự đọc `DoUong` (`TrangThaiBan = 1`) và `TuyChonPhaChe` từ SQL Server rồi mới dựng `@DanhSachMonJSON` truyền vào `dbo.SP_TaoDonBanHang`.
-- Chặn mảng món rỗng/`NULL`, chặn nhân viên sai chi nhánh (`NhanVien.MaCN ≠ MaCN`).
-- Không mở API sửa/xóa/hủy hóa đơn hay phiếu nhập vì các Trigger gốc hiện chỉ bắt `AFTER INSERT`.
-- Không sửa đổi cấu trúc bảng, Trigger hoặc Stored Procedure gốc của `QuanLyDoUongDB`.
+## 5. Kịch bản Demo từng vai trò khi bảo vệ
 
-## 5. Kịch bản Demo 3 phút bảo vệ đồ án
-
-1. **Phút 1 — Bán hàng & Transaction trừ kho:**
-   - Vào **Bán hàng (POS)**, chọn Chi nhánh 1, nhân viên CN1, chọn 1 khách hàng thành viên.
-   - Mở món *Trà Sữa Truyền Thống* → chọn **Size L (×1.3)** + **Trân châu đen** + **Kem cheese mặn** → Thanh toán.
-   - Mở biên lai: chỉ ra `MaHoaDonMoi`, `TuyChonJSON` gốc, điểm tích lũy tăng đúng `FLOOR(TongTien / 10000)`.
-   - Chuyển sang **Tồn kho quầy** → bấm làm mới để đối chiếu số gram/ml vừa bị Trigger trừ.
-2. **Phút 2 — Demo ROLLBACK & Nhập hàng:**
-   - Quay lại **POS**, đặt 1 món với số lượng `99999` (không vượt `DECIMAL(12,2)` của `ThanhTien`) → bấm Thanh toán → banner đỏ hiện lỗi **`SQL_50003`** chỉ đích danh nguyên liệu thiếu; xác nhận không sinh hóa đơn rác và không âm kho.
-   - Sang **Nhập hàng kho**, lập phiếu nhập bổ sung → xác nhận Trigger `TRG_ChiTietPhieuNhap_CongTonKho` tự `MERGE` cộng kho & tính `TongTienNhap`.
-3. **Phút 3 — Temporal Table & Báo cáo 12.000+ HĐ:**
-   - Sang **Menu & Lịch sử giá**, đổi thử giá 1 món → mở **Lịch sử** để chiếu mốc UTC → UTC+7 (`FOR SYSTEM_TIME ALL`) và đối chiếu giá snapshot trong `ChiTietHoaDon`.
-   - Sang **Báo cáo nhanh** để trình bày doanh thu theo chi nhánh/khung giờ, bảng xoay **`PIVOT`**, Top 3 món **`DENSE_RANK()`** và thống kê Topping **`OPENJSON`**.
+1. **Khách hàng (`/` & `/register`):** Đăng ký tài khoản mới → thêm ly nước xem thanh tiến trình *Mua thêm Xđ để được Freeship* → chọn **Giao hàng**, tick **Tách đá riêng** + **Hẹn giờ (07:00–22:00)** → đặt hàng → đặt đơn thứ 2 bấm **Dùng địa chỉ đơn trước**.
+2. **Nhân viên (`/staff/login` → `/pos`):** Đăng nhập `nhanvien1` → mở tab **Hàng đợi đơn online**, lọc `Giao hàng` / `Đến lấy`, thấy ngay badge nổi bật **`TÁCH ĐÁ RIÊNG`**, giờ hẹn và nút **Copy SĐT**; thử đặt `99999` ly trên POS để demo Trigger `50003` ROLLBACK.
+3. **Quản lý (`/staff/login` → `/manager`):** Đăng nhập `quanly1` → tạo/khóa tài khoản nhân viên thuộc CN1, lập phiếu nhập kho CN1, xem báo cáo CN1.
+4. **Admin (`/staff/login` → `/admin`):** Đăng nhập `admin` → xem báo cáo toàn chuỗi (`PIVOT`, `DENSE_RANK`, `OPENJSON`), sửa giá trên **Menu & Lịch sử giá Temporal** (`FOR SYSTEM_TIME ALL` UTC+7), quản lý toàn bộ tài khoản.

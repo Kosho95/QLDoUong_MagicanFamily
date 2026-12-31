@@ -2,7 +2,8 @@ USE master;
 GO
 
 -- =========================================================================
--- 0. ĐẢM BẢO CHẠY LẠI ĐƯỢC TỪ ĐẦU (XÓA CSDL CŨ NẾU ĐÃ TỒN TẠI)
+-- 0. ĐẢM BẢO CHẠY LẠI ĐƯỢC TỪ ĐẦU
+-- CẢNH BÁO: Lệnh dưới đây xóa toàn bộ CSDL QuanLyDoUongDB cũ nếu đã tồn tại
 -- =========================================================================
 IF DB_ID(N'QuanLyDoUongDB') IS NOT NULL
 BEGIN
@@ -145,23 +146,38 @@ CREATE TABLE dbo.KhachHang (
     CONSTRAINT CK_KhachHang_Hang CHECK (HangThanhVien IN (N'Thường', N'Bạc', N'Vàng', N'Kim Cương'))
 );
 
--- Bảng 10: Hóa đơn bán hàng (Bảng giao dịch chính > 10.000 dòng)
+-- Bảng 10: Hóa đơn bán hàng (Bổ sung thông tin nhận/giao hàng cho đặt online)
 CREATE TABLE dbo.HoaDon (
-    MaHD         INT IDENTITY(1,1) NOT NULL,
-    MaCN         INT NOT NULL,
-    MaNV         INT NOT NULL,
-    MaKH         INT NULL, -- Cho phép NULL với khách vãng lai
-    ThoiGianLap  DATETIME2(0) NOT NULL CONSTRAINT DF_HoaDon_ThoiGian DEFAULT (SYSDATETIME()),
-    TongTien     DECIMAL(12,2) NOT NULL CONSTRAINT DF_HoaDon_TongTien DEFAULT (0),
-    PhuongThucTT NVARCHAR(30) NOT NULL CONSTRAINT DF_HoaDon_PTTT DEFAULT (N'Tiền mặt'),
-    TrangThaiHD  NVARCHAR(30) NOT NULL CONSTRAINT DF_HoaDon_TrangThai DEFAULT (N'Hoàn thành'),
+    MaHD             INT IDENTITY(1,1) NOT NULL,
+    MaCN             INT NOT NULL,
+    MaNV             INT NOT NULL,
+    MaKH             INT NULL, -- Cho phép NULL với khách vãng lai
+    ThoiGianLap      DATETIME2(0) NOT NULL CONSTRAINT DF_HoaDon_ThoiGian DEFAULT (SYSDATETIME()),
+    TongTien         DECIMAL(12,2) NOT NULL CONSTRAINT DF_HoaDon_TongTien DEFAULT (0),
+    PhuongThucTT     NVARCHAR(30) NOT NULL CONSTRAINT DF_HoaDon_PTTT DEFAULT (N'Tiền mặt'),
+    TrangThaiHD      NVARCHAR(30) NOT NULL CONSTRAINT DF_HoaDon_TrangThai DEFAULT (N'Hoàn thành'),
+    HinhThucNhanHang NVARCHAR(20) NOT NULL CONSTRAINT DF_HoaDon_HinhThucNhan DEFAULT (N'Tại quầy'),
+    DiaChiGiaoHang   NVARCHAR(255) NULL,
+    SDTNguoiNhan     VARCHAR(15) NULL,
+    ThoiGianHenLay   DATETIME2(0) NULL, -- Dùng cho đơn Đến lấy (Pickup)
+    PhiGiaoHang      DECIMAL(10,2) NOT NULL CONSTRAINT DF_HoaDon_PhiGiaoHang DEFAULT (0),
+    GhiChuDonHang    NVARCHAR(255) NULL,
     CONSTRAINT PK_HoaDon PRIMARY KEY (MaHD),
     CONSTRAINT FK_HoaDon_ChiNhanh FOREIGN KEY (MaCN) REFERENCES dbo.ChiNhanh(MaCN),
     CONSTRAINT FK_HoaDon_NhanVien FOREIGN KEY (MaNV) REFERENCES dbo.NhanVien(MaNV),
     CONSTRAINT FK_HoaDon_KhachHang FOREIGN KEY (MaKH) REFERENCES dbo.KhachHang(MaKH),
     CONSTRAINT CK_HoaDon_TongTien CHECK (TongTien >= 0),
     CONSTRAINT CK_HoaDon_PTTT CHECK (PhuongThucTT IN (N'Tiền mặt', N'Chuyển khoản', N'Ví điện tử', N'Thẻ')),
-    CONSTRAINT CK_HoaDon_TrangThai CHECK (TrangThaiHD IN (N'Hoàn thành', N'Đã hủy'))
+    CONSTRAINT CK_HoaDon_TrangThai CHECK (TrangThaiHD IN (N'Hoàn thành', N'Đã hủy')),
+    CONSTRAINT CK_HoaDon_HinhThucNhan CHECK (HinhThucNhanHang IN (N'Tại quầy', N'Đến lấy', N'Giao hàng')),
+    CONSTRAINT CK_HoaDon_PhiGiaoHang CHECK (PhiGiaoHang >= 0),
+    CONSTRAINT CK_HoaDon_ThongTinGiao CHECK (
+        HinhThucNhanHang <> N'Giao hàng'
+        OR (
+            DiaChiGiaoHang IS NOT NULL AND LEN(LTRIM(RTRIM(DiaChiGiaoHang))) > 0
+            AND SDTNguoiNhan IS NOT NULL AND LEN(LTRIM(RTRIM(SDTNguoiNhan))) > 0
+        )
+    )
 );
 
 -- Bảng 11: Chi tiết hóa đơn (Lưu tùy chọn Size, Đường, Đá, Topping dưới dạng JSON)
@@ -183,6 +199,11 @@ CREATE TABLE dbo.ChiTietHoaDon (
     CONSTRAINT CK_CTHD_ValidJSON CHECK (TuyChonJSON IS NULL OR ISJSON(TuyChonJSON) = 1)
 );
 GO
+
+-- =========================================================================
+-- 4. CỤM 4: NHẬP HÀNG & NHÀ CUNG CẤP (3 BẢNG)
+-- =========================================================================
+
 -- Bảng 12: Nhà cung cấp nguyên liệu
 CREATE TABLE dbo.NhaCungCap (
     MaNCC       INT IDENTITY(1,1) NOT NULL,
@@ -211,7 +232,7 @@ CREATE TABLE dbo.PhieuNhapKho (
     CONSTRAINT CK_PhieuNhap_TongTien CHECK (TongTienNhap >= 0)
 );
 
--- Bảng 14: Chi tiết phiếu nhập kho (Thực thể yếu)
+-- Bảng 14: Chi tiết phiếu nhập kho
 CREATE TABLE dbo.ChiTietPhieuNhap (
     MaCTPN        INT IDENTITY(1,1) NOT NULL,
     MaPN          INT NOT NULL,
@@ -228,10 +249,44 @@ CREATE TABLE dbo.ChiTietPhieuNhap (
 GO
 
 -- =========================================================================
+-- 5. CỤM 5: TÀI KHOẢN & PHÂN QUYỀN (1 BẢNG)
+-- =========================================================================
+
+-- Bảng 15: Tài khoản đăng nhập theo vai trò (Admin, QuanLy, NhanVien, KhachHang)
+CREATE TABLE dbo.TaiKhoan (
+    MaTK        INT IDENTITY(1,1) NOT NULL,
+    TenDangNhap VARCHAR(50) NOT NULL,
+    MatKhauHash NVARCHAR(255) NOT NULL, -- Phải băm bằng bcrypt/scrypt, KHÔNG lưu mật khẩu thường
+    VaiTro      NVARCHAR(20) NOT NULL,
+    MaNV        INT NULL,
+    MaKH        INT NULL,
+    TrangThai   BIT NOT NULL CONSTRAINT DF_TaiKhoan_TrangThai DEFAULT (1),
+    NgayTao     DATETIME2(0) NOT NULL CONSTRAINT DF_TaiKhoan_NgayTao DEFAULT (SYSDATETIME()),
+    CONSTRAINT PK_TaiKhoan PRIMARY KEY (MaTK),
+    CONSTRAINT UQ_TaiKhoan_TenDangNhap UNIQUE (TenDangNhap),
+    CONSTRAINT FK_TaiKhoan_NhanVien FOREIGN KEY (MaNV) REFERENCES dbo.NhanVien(MaNV),
+    CONSTRAINT FK_TaiKhoan_KhachHang FOREIGN KEY (MaKH) REFERENCES dbo.KhachHang(MaKH),
+    CONSTRAINT CK_TaiKhoan_VaiTro CHECK (VaiTro IN (N'Admin', N'QuanLy', N'NhanVien', N'KhachHang')),
+    CONSTRAINT CK_TaiKhoan_VaiTro_LienKet CHECK (
+        (VaiTro = N'KhachHang' AND MaKH IS NOT NULL AND MaNV IS NULL) OR
+        (VaiTro IN (N'QuanLy', N'NhanVien') AND MaNV IS NOT NULL AND MaKH IS NULL) OR
+        (VaiTro = N'Admin' AND MaKH IS NULL)
+    )
+);
+GO
+
+-- Đảm bảo mỗi nhân viên và mỗi khách hàng chỉ có tối đa 1 tài khoản (SQL Server dùng Filtered Unique Index)
+CREATE UNIQUE NONCLUSTERED INDEX UX_TaiKhoan_MaNV ON dbo.TaiKhoan(MaNV) WHERE MaNV IS NOT NULL;
+CREATE UNIQUE NONCLUSTERED INDEX UX_TaiKhoan_MaKH ON dbo.TaiKhoan(MaKH) WHERE MaKH IS NOT NULL;
+GO
+
+-- =========================================================================
 -- 4. INDEX HỖ TRỢ TRUY VẤN BÁO CÁO HIỆU NĂNG CAO
 -- =========================================================================
 CREATE NONCLUSTERED INDEX IX_HoaDon_ThoiGian_ChiNhanh ON dbo.HoaDon(ThoiGianLap, MaCN) INCLUDE (TongTien, TrangThaiHD);
 CREATE NONCLUSTERED INDEX IX_CTHD_MaDU ON dbo.ChiTietHoaDon(MaDU) INCLUDE (MaHD, SoLuong, ThanhTien);
+CREATE UNIQUE INDEX UX_TaiKhoan_MaNV ON dbo.TaiKhoan(MaNV) WHERE MaNV IS NOT NULL;
+CREATE UNIQUE INDEX UX_TaiKhoan_MaKH ON dbo.TaiKhoan(MaKH) WHERE MaKH IS NOT NULL;
 GO
 
 -- =========================================================================

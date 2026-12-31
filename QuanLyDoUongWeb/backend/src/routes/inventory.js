@@ -1,18 +1,26 @@
 import { Router } from 'express';
 import { getPool, sql } from '../config/db.js';
-import { asyncHandler, parsePositiveInt } from '../utils/errors.js';
+import { asyncHandler } from '../utils/errors.js';
+import {
+  requireAuth,
+  requireRole,
+  resolveScopedBranchId,
+} from '../middleware/auth.js';
 
 const router = Router();
 
 router.get(
   '/',
+  requireAuth,
+  requireRole('Admin', 'QuanLy', 'NhanVien'),
   asyncHandler(async (req, res) => {
+    const scopedBranchId = resolveScopedBranchId(req.user, req.query.branchId);
     const pool = await getPool();
     const request = pool.request();
     const conditions = [];
 
-    if (req.query.branchId !== undefined && req.query.branchId !== '') {
-      request.input('MaCN', sql.Int, parsePositiveInt(req.query.branchId, 'branchId'));
+    if (scopedBranchId !== null) {
+      request.input('MaCN', sql.Int, scopedBranchId);
       conditions.push('tk.MaCN = @MaCN');
     }
 

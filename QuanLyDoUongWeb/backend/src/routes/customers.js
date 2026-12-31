@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { getPool, sql } from '../config/db.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 const ALLOWED_TIERS = ['Thường', 'Bạc', 'Vàng', 'Kim Cương'];
+
+router.use(requireAuth, requireRole('Admin', 'QuanLy', 'NhanVien'));
 
 router.get(
   '/',

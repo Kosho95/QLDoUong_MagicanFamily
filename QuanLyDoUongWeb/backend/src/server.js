@@ -1,10 +1,13 @@
 import express from 'express';
 import cors from 'cors';
+import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDbHealth } from './config/db.js';
 import { errorMiddleware } from './utils/errors.js';
+import authRouter from './routes/auth.js';
+import accountsRouter from './routes/accounts.js';
 import catalogRouter from './routes/catalog.js';
 import ordersRouter from './routes/orders.js';
 import inventoryRouter from './routes/inventory.js';
@@ -23,12 +26,13 @@ app.disable('x-powered-by');
 app.use(
   cors({
     origin: CORS_ORIGIN.split(',').map((s) => s.trim()),
+    credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
   })
 );
+app.use(cookieParser());
 app.use(express.json({ limit: '1mb' }));
 
-// Security headers cơ bản
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -50,6 +54,8 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+app.use('/api/auth', authRouter);
+app.use('/api/accounts', accountsRouter);
 app.use('/api', catalogRouter);
 app.use('/api/orders', ordersRouter);
 app.use('/api/inventory', inventoryRouter);
