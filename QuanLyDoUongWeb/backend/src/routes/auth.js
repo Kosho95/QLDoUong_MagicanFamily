@@ -1,12 +1,21 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { getPool, sql } from '../config/db.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 import {
   clearAuthCookie,
+  clearRefreshCookie,
+  hashOpaqueToken,
+  issueRefreshToken,
   loadAccountById,
+  REFRESH_COOKIE_NAME,
   requireAuth,
+  revokeAllRefreshTokensForUser,
+  revokeRefreshToken,
+  rotateRefreshToken,
   setAuthCookie,
+  setRefreshCookie,
   signAuthToken,
 } from '../middleware/auth.js';
 
@@ -18,7 +27,6 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = req.body ?? {};
 
-    // Chặn leo thang đặc quyền: tuyệt đối không nhận VaiTro từ client
     if (body.vaiTro !== undefined && body.vaiTro !== 'KhachHang') {
       throw new AppError(
         403,
@@ -100,8 +108,10 @@ router.post(
     }
 
     const user = await loadAccountById(newMaTK);
-    const token = signAuthToken(user);
-    setAuthCookie(res, token);
+    const accessToken = signAuthToken(user);
+    const { rawToken: refreshToken } = await issueRefreshToken(user.maTK);
+    setAuthCookie(res, accessToken);
+    setRefreshCookie(res, refreshToken);
 
     res.status(201).json({
       message: 'Đăng ký tài khoản thành viên thành công!',
@@ -166,8 +176,10 @@ router.post(
     }
 
     const user = await loadAccountById(Number(row.MaTK));
-    const token = signAuthToken(user);
-    setAuthCookie(res, token);
+    const accessToken = signAuthToken(user);
+    const { rawToken: refreshToken } = await issueRefreshToken(user.maTK);
+    setAuthCookie(res, accessToken);
+    setRefreshCookie(res, refreshToken);
 
     res.json({
       message: 'Đăng nhập thành công.',
@@ -176,16 +188,217 @@ router.post(
   })
 );
 
-router.post('/logout', (_req, res) => {
-  clearAuthCookie(res);
-  res.json({ message: 'Đã đăng xuất.' });
-});
+router.post(
+  '/refresh',
+  asyncHandler(async (req, res) => {
+    const rawOldToken = req.cookies?.[REFRESH_COOKIE_NAME];
+    try {
+      const { account, newRawRefreshToken } = await rotateRefreshToken(rawOldToken);
+      const newAccessToken = signAuthToken(account);
+      setAuthCookie(res, newAccessToken);
+      setRefreshCookie(res, newRawRefreshToken);
+      res.json({ message: 'Đã làm mới phiên đăng nhập.', user: account });
+    } catch (err) {
+      clearAuthCookie(res);
+      clearRefreshCookie(res);
+      throw err;
+    }
+  })
+);
+
+router.post(
+  '/logout',
+  asyncHandler(async (req, res) => {
+    await revokeRefreshToken(req.cookies?.[REFRESH_COOKIE_NAME]);
+    clearAuthCookie(res);
+    clearRefreshCookie(res);
+    res.json({ message: 'Đã đăng xuất và thu hồi Refresh Token.' });
+  })
+);
 
 router.get(
   '/me',
   requireAuth,
   asyncHandler(async (req, res) => {
     res.json({ user: req.user });
+  })
+);
+
+router.post(
+  '/change-password',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const matKhauCu = String(req.body?.matKhauCu ?? '');
+    const matKhauMoi = String(req.body?.matKhauMoi ?? '');
+
+    if (!matKhauCu || !matKhauMoi) {
+      throw new AppError(400, 'MISSING_PASSWORDS', 'Vui lòng nhập mật khẩu cũ và mật khẩu mới.');
+    }
+    if (matKhauMoi.length < 6 || matKhauMoi.length > 100) {
+      throw new AppError(400, 'INVALID_PASSWORD', 'Mật khẩu mới phải từ 6 đến 100 ký tự.');
+    }
+    if (matKhauCu === matKhauMoi) {
+      throw new AppError(400, 'SAME_PASSWORD', 'Mật khẩu mới phải khác mật khẩu hiện tại.');
+    }
+
+    const pool = await getPool();
+    const resAcc = await pool
+      .request()
+      .input('MaTK', sql.Int, req.user.maTK)
+      .query('SELECT MatKhauHash FROM dbo.TaiKhoan WHERE MaTK = @MaTK');
+
+    const row = resAcc.recordset[0];
+    if (!row || !(await bcrypt.compare(matKhauCu, row.MatKhauHash))) {
+      throw new AppError(401, 'WRONG_CURRENT_PASSWORD', 'Mật khẩu hiện tại không chính xác.');
+    }
+
+    const newHash = await bcrypt.hash(matKhauMoi, SALT_ROUNDS);
+    await pool
+      .request()
+      .input('MaTK', sql.Int, req.user.maTK)
+      .input('MatKhauHash', sql.NVarChar(255), newHash)
+      .query('UPDATE dbo.TaiKhoan SET MatKhauHash = @MatKhauHash WHERE MaTK = @MaTK');
+
+    // Thu hồi toàn bộ Refresh Token cũ và cấp cặp token mới cho phiên hiện tại
+    await revokeAllRefreshTokensForUser(req.user.maTK);
+    const accessToken = signAuthToken(req.user);
+    const { rawToken: refreshToken } = await issueRefreshToken(req.user.maTK);
+    setAuthCookie(res, accessToken);
+    setRefreshCookie(res, refreshToken);
+
+    res.json({
+      message: 'Đổi mật khẩu thành công. Các phiên đăng nhập khác đã bị thu hồi.',
+    });
+  })
+);
+
+router.post(
+  '/forgot-password',
+  asyncHandler(async (req, res) => {
+    const tenDangNhap = String(req.body?.tenDangNhap ?? '').trim();
+    if (!tenDangNhap) {
+      throw new AppError(400, 'MISSING_USERNAME', 'Vui lòng nhập tên đăng nhập.');
+    }
+
+    const pool = await getPool();
+    const resAcc = await pool
+      .request()
+      .input('TenDangNhap', sql.VarChar(50), tenDangNhap)
+      .query('SELECT MaTK, TrangThai FROM dbo.TaiKhoan WHERE TenDangNhap = @TenDangNhap');
+
+    const isDev = (process.env.NODE_ENV || 'development') !== 'production';
+    const row = resAcc.recordset[0];
+    if (!row || !row.TrangThai) {
+      // Phản hồi chung tránh dò tên đăng nhập tồn tại
+      return res.json({
+        message: 'Nếu tài khoản tồn tại và đang hoạt động, mã đặt lại mật khẩu (hạn 15 phút) đã được tạo.',
+      });
+    }
+
+    const rawCode = String(crypto.randomInt(100000, 999999));
+    const tokenHash = hashOpaqueToken(rawCode);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    // Đánh dấu mã cũ chưa dùng là đã hết hiệu lực
+    await pool
+      .request()
+      .input('MaTK', sql.Int, Number(row.MaTK))
+      .query('UPDATE dbo.PasswordResetTokens SET UsedAt = SYSDATETIME() WHERE MaTK = @MaTK AND UsedAt IS NULL');
+
+    await pool
+      .request()
+      .input('MaTK', sql.Int, Number(row.MaTK))
+      .input('TokenHash', sql.VarChar(128), tokenHash)
+      .input('ExpiresAt', sql.DateTime2(0), expiresAt)
+      .query(`
+        INSERT INTO dbo.PasswordResetTokens (MaTK, TokenHash, ExpiresAt)
+        VALUES (@MaTK, @TokenHash, @ExpiresAt)
+      `);
+
+    if (isDev) {
+      console.log(`[DEV ONLY] Mã đặt lại mật khẩu cho "${tenDangNhap}": ${rawCode} (hạn 15 phút)`);
+    }
+
+    res.json({
+      message: 'Mã đặt lại mật khẩu (hạn 15 phút) đã được tạo (mô phỏng gửi email ở môi trường dev).',
+      ...(isDev ? { demoResetCode: rawCode, expiresAt: expiresAt.toISOString() } : {}),
+    });
+  })
+);
+
+router.post(
+  '/reset-password',
+  asyncHandler(async (req, res) => {
+    const tenDangNhap = String(req.body?.tenDangNhap ?? '').trim();
+    const resetCode = String(req.body?.resetCode ?? '').trim();
+    const matKhauMoi = String(req.body?.matKhauMoi ?? '');
+
+    if (!tenDangNhap || !resetCode || !matKhauMoi) {
+      throw new AppError(400, 'MISSING_FIELDS', 'Cần nhập tên đăng nhập, mã xác nhận và mật khẩu mới.');
+    }
+    if (matKhauMoi.length < 6 || matKhauMoi.length > 100) {
+      throw new AppError(400, 'INVALID_PASSWORD', 'Mật khẩu mới phải từ 6 đến 100 ký tự.');
+    }
+
+    const pool = await getPool();
+    const accRes = await pool
+      .request()
+      .input('TenDangNhap', sql.VarChar(50), tenDangNhap)
+      .query('SELECT MaTK, TrangThai FROM dbo.TaiKhoan WHERE TenDangNhap = @TenDangNhap');
+
+    const acc = accRes.recordset[0];
+    if (!acc || !acc.TrangThai) {
+      throw new AppError(400, 'INVALID_RESET_CODE', 'Mã đặt lại không hợp lệ hoặc đã hết hạn.');
+    }
+
+    const tokenRes = await pool
+      .request()
+      .input('MaTK', sql.Int, Number(acc.MaTK))
+      .input('TokenHash', sql.VarChar(128), hashOpaqueToken(resetCode))
+      .query(`
+        SELECT TOP 1 MaPRT, ExpiresAt, UsedAt
+        FROM dbo.PasswordResetTokens
+        WHERE MaTK = @MaTK AND TokenHash = @TokenHash
+        ORDER BY MaPRT DESC
+      `);
+
+    const tok = tokenRes.recordset[0];
+    if (!tok || tok.UsedAt !== null || new Date(tok.ExpiresAt).getTime() <= Date.now()) {
+      throw new AppError(400, 'INVALID_RESET_CODE', 'Mã đặt lại không hợp lệ, đã sử dụng hoặc hết hạn.');
+    }
+
+    const newHash = await bcrypt.hash(matKhauMoi, SALT_ROUNDS);
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx)
+        .input('MaTK', sql.Int, Number(acc.MaTK))
+        .input('MatKhauHash', sql.NVarChar(255), newHash)
+        .query('UPDATE dbo.TaiKhoan SET MatKhauHash = @MatKhauHash WHERE MaTK = @MaTK');
+
+      await new sql.Request(tx)
+        .input('MaPRT', sql.Int, Number(tok.MaPRT))
+        .query('UPDATE dbo.PasswordResetTokens SET UsedAt = SYSDATETIME() WHERE MaPRT = @MaPRT');
+
+      await new sql.Request(tx)
+        .input('MaTK', sql.Int, Number(acc.MaTK))
+        .query('UPDATE dbo.RefreshTokens SET RevokedAt = SYSDATETIME() WHERE MaTK = @MaTK AND RevokedAt IS NULL');
+
+      await tx.commit();
+    } catch (err) {
+      if (tx._aborted !== true) {
+        try {
+          await tx.rollback();
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+
+    res.json({
+      message: 'Đặt lại mật khẩu thành công. Bạn có thể đăng nhập bằng mật khẩu mới.',
+    });
   })
 );
 

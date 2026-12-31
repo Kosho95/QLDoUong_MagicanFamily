@@ -76,6 +76,11 @@ export default function StaffLoginPage() {
                   className={inputClass}
                 />
               </Field>
+              <div className="text-right -mt-2">
+                <Link to="/forgot-password" className="text-xs text-brand hover:underline">
+                  Quên mật khẩu?
+                </Link>
+              </div>
               <Button type="submit" className="w-full" size="lg" disabled={submitting}>
                 <LogIn className="w-4 h-4" />
                 {submitting ? 'Đang xác thực JWT...' : 'Đăng nhập Nội bộ'}

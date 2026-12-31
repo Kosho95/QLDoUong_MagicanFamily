@@ -376,6 +376,18 @@ router.post(
         );
       }
       branchId = parsePositiveInt(body.branchId, 'branchId');
+      // BẮT BUỘC kiểm tra chi nhánh tồn tại & đang mở trước khi tìm nhân viên tiếp nhận
+      const brCheck = await pool
+        .request()
+        .input('MaCN', sql.Int, branchId)
+        .query('SELECT MaCN, TenCN, TrangThai FROM dbo.ChiNhanh WHERE MaCN = @MaCN');
+      if (!brCheck.recordset.length) {
+        throw new AppError(404, 'BRANCH_NOT_FOUND', 'Chi nhánh không tồn tại.');
+      }
+      if (!brCheck.recordset[0].TrangThai) {
+        throw new AppError(400, 'BRANCH_INACTIVE', 'Chi nhánh này đang tạm ngưng hoạt động.');
+      }
+
       // BẮT BUỘC lấy MaKH từ JWT, tuyệt đối không tin customerId từ body
       customerId = req.user.maKH;
 
@@ -455,7 +467,9 @@ router.post(
       );
     }
 
+    // Kiểm tra khách hàng (chụp lại điểm & hạng trước khi đặt để báo lên hạng!)
     let pointsBefore = null;
+    let tierBefore = null;
     if (customerId !== null) {
       const custRes = await pool
         .request()
@@ -465,6 +479,7 @@ router.post(
         throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Không tìm thấy khách hàng thành viên.');
       }
       pointsBefore = Number(custRes.recordset[0].DiemTichLuy);
+      tierBefore = custRes.recordset[0].HangThanhVien;
     }
 
     // Tải bảng giá chuẩn từ DB (TUYỆT ĐỐI không tin giá từ Frontend!)
@@ -554,6 +569,9 @@ router.post(
     const serverShippingFee = calculateShippingFee(hinhThucNhanHang, drinkSubtotal);
     const jsonPayload = JSON.stringify(trustedItems);
 
+    // Đơn online bắt đầu từ "Chờ xác nhận"; đơn tại quầy hoàn thành ngay
+    const initialStatus = hinhThucNhanHang === 'Tại quầy' ? 'Hoàn thành' : 'Chờ xác nhận';
+
     let spResult;
     try {
       const spReq = pool.request();
@@ -568,6 +586,7 @@ router.post(
       spReq.input('PhiGiaoHang', sql.Decimal(10, 2), serverShippingFee);
       spReq.input('GhiChuDonHang', sql.NVarChar(255), ghiChuDonHang);
       spReq.input('ThoiGianHenLay', sql.DateTime2(0), thoiGianHenLay);
+      spReq.input('TrangThaiBanDau', sql.NVarChar(30), initialStatus);
       spResult = await spReq.execute('dbo.SP_TaoDonBanHang');
     } catch (err) {
       const sqlInfo = extractSqlErrorInfo(err);
@@ -618,6 +637,8 @@ router.post(
       header?.DiemHienTai !== null && header?.DiemHienTai !== undefined
         ? Number(header.DiemHienTai)
         : null;
+    const tierAfter = header?.HangThanhVien || null;
+    const tierUpgraded = Boolean(tierBefore && tierAfter && tierBefore !== tierAfter);
 
     res.status(201).json({
       message: createdRow?.ThongBao || 'Bán hàng thành công!',
@@ -631,6 +652,9 @@ router.post(
         pointsBefore,
         pointsEarned:
           pointsBefore !== null && pointsAfter !== null ? pointsAfter - pointsBefore : 0,
+        tierBefore,
+        tierAfter,
+        tierUpgraded,
         items: itemsRes.recordset.map((item) => ({
           ...item,
           DonGiaCoBan: Number(item.DonGiaCoBan),
@@ -638,6 +662,83 @@ router.post(
           ThanhTien: Number(item.ThanhTien),
           TuyChonParsed: safeParseJson(item.TuyChonJSON),
         })),
+      },
+    });
+  })
+);
+
+// Chuyển trạng thái đơn hàng theo state machine hợp lệ (chỉ UPDATE dbo.HoaDon -> KHÔNG trừ kho lần 2!)
+const VALID_TRANSITIONS = {
+  'Giao hàng': {
+    'Chờ xác nhận': ['Đang pha chế', 'Đã hủy'],
+    'Đang pha chế': ['Đang giao', 'Đã hủy'],
+    'Đang giao': ['Hoàn thành'],
+    'Hoàn thành': [],
+    'Đã hủy': [],
+  },
+  'Đến lấy': {
+    'Chờ xác nhận': ['Đang pha chế', 'Đã hủy'],
+    'Đang pha chế': ['Hoàn thành', 'Đã hủy'],
+    'Hoàn thành': [],
+    'Đã hủy': [],
+  },
+  'Tại quầy': {
+    'Chờ xác nhận': ['Đang pha chế', 'Đã hủy'],
+    'Đang pha chế': ['Hoàn thành', 'Đã hủy'],
+    'Hoàn thành': [],
+    'Đã hủy': [],
+  },
+};
+
+router.patch(
+  '/:id/status',
+  requireAuth,
+  requireRole('Admin', 'QuanLy', 'NhanVien'),
+  asyncHandler(async (req, res) => {
+    const orderId = parsePositiveInt(req.params.id, 'MaHD');
+    const nextStatus = String(req.body?.trangThaiHD ?? '').trim();
+    const allowedStatuses = ['Chờ xác nhận', 'Đang pha chế', 'Đang giao', 'Hoàn thành', 'Đã hủy'];
+    if (!allowedStatuses.includes(nextStatus)) {
+      throw new AppError(400, 'INVALID_STATUS', 'Trạng thái đơn hàng không hợp lệ.');
+    }
+
+    const pool = await getPool();
+    const ordRes = await pool
+      .request()
+      .input('MaHD', sql.Int, orderId)
+      .query('SELECT MaHD, MaCN, HinhThucNhanHang, TrangThaiHD FROM dbo.HoaDon WHERE MaHD = @MaHD');
+
+    const order = ordRes.recordset[0];
+    if (!order) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Không tìm thấy hóa đơn.');
+    }
+
+    // Scope chi nhánh
+    resolveScopedBranchId(req.user, order.MaCN);
+
+    const flow = VALID_TRANSITIONS[order.HinhThucNhanHang] || VALID_TRANSITIONS['Tại quầy'];
+    const allowedNext = flow[order.TrangThaiHD] || [];
+    if (!allowedNext.includes(nextStatus)) {
+      throw new AppError(
+        400,
+        'INVALID_STATUS_TRANSITION',
+        `Không thể chuyển đơn "${order.HinhThucNhanHang}" từ "${order.TrangThaiHD}" sang "${nextStatus}".`
+      );
+    }
+
+    // Chỉ UPDATE cột TrangThaiHD trên HoaDon — Trigger trừ kho trên ChiTietHoaDon KHÔNG chạy lại!
+    await pool
+      .request()
+      .input('MaHD', sql.Int, orderId)
+      .input('TrangThaiHD', sql.NVarChar(30), nextStatus)
+      .query('UPDATE dbo.HoaDon SET TrangThaiHD = @TrangThaiHD WHERE MaHD = @MaHD');
+
+    res.json({
+      message: `Đã chuyển đơn #${orderId} sang trạng thái "${nextStatus}".`,
+      data: {
+        MaHD: orderId,
+        previousStatus: order.TrangThaiHD,
+        TrangThaiHD: nextStatus,
       },
     });
   })

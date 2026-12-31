@@ -7,6 +7,7 @@ import {
   Code2,
   Coffee,
   History,
+  KeyRound,
   LogIn,
   LogOut,
   MapPin,
@@ -16,12 +17,14 @@ import {
   ShieldCheck,
   ShoppingCart,
   Snowflake,
+  Sparkles,
   Store,
   Trash2,
   Truck,
 } from 'lucide-react';
 import { api } from '../api.js';
 import { getHomePathForRole, useAuth } from '../context/AuthContext.jsx';
+import { ChangePasswordModal } from '../components/ChangePasswordModal.jsx';
 import {
   formatDateTime,
   formatOptionsSummary,
@@ -96,9 +99,55 @@ export default function CustomerOrderPage() {
   const [receipt, setReceipt] = useState(null);
   const [showRawJson, setShowRawJson] = useState(false);
 
-  // My orders
+  // My orders & password modal
   const [myOrders, setMyOrders] = useState([]);
   const [loadingMyOrders, setLoadingMyOrders] = useState(false);
+  const [showChangePwd, setShowChangePwd] = useState(false);
+
+  const getTierProgress = (points = 0) => {
+    const p = Number(points) || 0;
+    if (p >= 1000) return { current: 'Kim Cương', next: null, remaining: 0, pct: 100 };
+    if (p >= 500) return { current: 'Vàng', next: 'Kim Cương', remaining: 1000 - p, pct: Math.round(((p - 500) / 500) * 100) };
+    if (p >= 200) return { current: 'Bạc', next: 'Vàng', remaining: 500 - p, pct: Math.round(((p - 200) / 300) * 100) };
+    return { current: 'Thường', next: 'Bạc', remaining: 200 - p, pct: Math.round((p / 200) * 100) };
+  };
+
+  const renderOrderStepper = (ord) => {
+    if (ord.TrangThaiHD === 'Đã hủy') {
+      return <Badge className="bg-danger-soft text-danger border-red-200">Đơn đã hủy</Badge>;
+    }
+    const steps =
+      ord.HinhThucNhanHang === 'Giao hàng'
+        ? ['Chờ xác nhận', 'Đang pha chế', 'Đang giao', 'Hoàn thành']
+        : ['Chờ xác nhận', 'Đang pha chế', 'Hoàn thành'];
+    const curIdx = Math.max(0, steps.indexOf(ord.TrangThaiHD));
+    return (
+      <div className="flex items-center gap-1.5 flex-wrap mt-2">
+        {steps.map((st, idx) => {
+          const done = idx < curIdx;
+          const active = idx === curIdx;
+          return (
+            <React.Fragment key={st}>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                  active
+                    ? 'bg-brand text-white border-brand'
+                    : done
+                    ? 'bg-matcha-soft text-matcha border-green-200'
+                    : 'bg-subtle text-ink-muted border-line'
+                }`}
+              >
+                {done ? `✓ ${st}` : st}
+              </span>
+              {idx < steps.length - 1 && (
+                <span className={`w-4 h-0.5 ${done ? 'bg-green-500' : 'bg-line-strong'}`} />
+              )}
+            </React.Fragment>
+          );
+        })}
+      </div>
+    );
+  };
 
   const loadMenu = useCallback(async () => {
     setLoading(true);
@@ -320,6 +369,10 @@ export default function CustomerOrderPage() {
                     Vào trang {user.vaiTro}
                   </Button>
                 )}
+                <Button variant="ghost" size="sm" onClick={() => setShowChangePwd(true)} title="Đổi mật khẩu">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Đổi MK</span>
+                </Button>
                 <Button variant="secondary" size="sm" onClick={logout}>
                   <LogOut className="w-3.5 h-3.5" />
                   Đăng xuất
@@ -360,12 +413,33 @@ export default function CustomerOrderPage() {
         {tab === 'my-orders' && user?.vaiTro === 'KhachHang' ? (
           <Card className="overflow-hidden">
             <CardHeader>
-              <div>
+              <div className="flex-1 min-w-0">
                 <h2 className="text-base font-bold text-ink">Lịch sử đơn hàng của {user.hoTen}</h2>
                 <p className="text-xs text-ink-muted">
                   Tích lũy hiện tại: <strong>{user.diemTichLuy ?? 0} điểm</strong> • Hạng{' '}
                   <strong>{user.hangThanhVien || 'Thường'}</strong>
                 </p>
+                {(() => {
+                  const prog = getTierProgress(user.diemTichLuy);
+                  return (
+                    <div className="mt-2 max-w-md space-y-1">
+                      <div className="flex justify-between text-[11px] text-ink-secondary">
+                        {prog.next ? (
+                          <span>
+                            Còn <strong className="text-brand">{prog.remaining} điểm</strong> để lên hạng{' '}
+                            <strong>{prog.next}</strong>
+                          </span>
+                        ) : (
+                          <span className="text-matcha font-semibold">Bạn đã đạt hạng cao nhất (Kim Cương)!</span>
+                        )}
+                        <span className="font-mono">{prog.pct}%</span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
+                        <div className="h-full bg-brand transition-all" style={{ width: `${prog.pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
               <Button variant="secondary" size="sm" onClick={loadMyOrders}>
                 Làm mới
@@ -397,6 +471,7 @@ export default function CustomerOrderPage() {
                       {ord.GhiChuDonHang && (
                         <div className="text-xs text-ink-muted">Ghi chú: {ord.GhiChuDonHang}</div>
                       )}
+                      {renderOrderStepper(ord)}
                     </div>
                     <div className="text-right">
                       <div className="text-base font-bold text-ink tabular-nums">{formatVND(ord.TongTien)}</div>
@@ -915,10 +990,24 @@ export default function CustomerOrderPage() {
               </table>
             </div>
 
+            {receipt.data.tierUpgraded && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center gap-2.5 text-xs">
+                <Sparkles className="w-5 h-5 text-amber-600 shrink-0" />
+                <div>
+                  <strong className="text-sm">Chúc mừng bạn đã lên hạng {receipt.data.tierAfter}!</strong>
+                  <div>
+                    Từ hạng <strong>{receipt.data.tierBefore}</strong> →{' '}
+                    <strong>{receipt.data.tierAfter}</strong> (tổng {receipt.data.DiemHienTai} điểm tích lũy).
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center justify-between pt-2 border-t border-line text-xs">
               <div>
                 Điểm thưởng: <strong className="text-matcha">+{receipt.data.pointsEarned} điểm</strong>{' '}
-                (Tổng: <strong>{receipt.data.DiemHienTai} điểm</strong>)
+                (Tổng: <strong>{receipt.data.DiemHienTai} điểm</strong> • Hạng{' '}
+                <strong>{receipt.data.tierAfter || receipt.data.HangThanhVien}</strong>)
               </div>
               <div className="text-right">
                 <div className="text-ink-muted">Phí ship: {formatVND(receipt.data.PhiGiaoHang || 0)}</div>
@@ -930,6 +1019,7 @@ export default function CustomerOrderPage() {
           </div>
         )}
       </Modal>
+      <ChangePasswordModal open={showChangePwd} onClose={() => setShowChangePwd(false)} />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import CustomerOrderPage from './pages/CustomerOrderPage.jsx';
 import CustomerLoginPage from './pages/CustomerLoginPage.jsx';
 import RegisterPage from './pages/RegisterPage.jsx';
 import StaffLoginPage from './pages/StaffLoginPage.jsx';
+import ForgotPasswordPage from './pages/ForgotPasswordPage.jsx';
 import PosWorkspacePage from './pages/PosWorkspacePage.jsx';
 import ManagerDashboardPage from './pages/ManagerDashboardPage.jsx';
 import AdminDashboardPage from './pages/AdminDashboardPage.jsx';
@@ -57,6 +58,7 @@ function AppRoutes() {
 
       {/* Cổng Nội bộ */}
       <Route path="/staff/login" element={<StaffLoginPage />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
 
       <Route
         path="/pos"

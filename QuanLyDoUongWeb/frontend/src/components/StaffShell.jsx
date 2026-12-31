@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   Coffee,
   Database,
+  KeyRound,
   LogOut,
   Menu,
   ShieldCheck,
@@ -10,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import { ChangePasswordModal } from './ChangePasswordModal.jsx';
 import { Badge, Button } from './ui.jsx';
 
 export function StaffShell({
@@ -24,6 +26,7 @@ export function StaffShell({
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [showChangePwd, setShowChangePwd] = useState(false);
 
   const isConnected = dbHealth?.status === 'ok';
 
@@ -155,6 +158,10 @@ export function StaffShell({
             </div>
           )}
         </div>
+        <Button variant="ghost" size="sm" className="w-full justify-start" onClick={() => setShowChangePwd(true)}>
+          <KeyRound className="w-3.5 h-3.5" />
+          Đổi mật khẩu
+        </Button>
         <Button variant="secondary" size="sm" className="w-full" onClick={handleLogout}>
           <LogOut className="w-3.5 h-3.5" />
           Đăng xuất
@@ -194,6 +201,7 @@ export function StaffShell({
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">{children}</main>
       </div>
+      <ChangePasswordModal open={showChangePwd} onClose={() => setShowChangePwd(false)} />
     </div>
   );
 }

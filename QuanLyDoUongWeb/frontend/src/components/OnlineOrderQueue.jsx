@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowRight,
   Check,
   Clock,
   Code2,
@@ -43,6 +44,29 @@ const DELIVERY_BADGE = {
   'Tại quầy': 'bg-subtle text-ink-secondary border-line',
 };
 
+const STATUS_BADGE = {
+  'Chờ xác nhận': 'bg-amber-100 text-amber-900 border-amber-300',
+  'Đang pha chế': 'bg-blue-100 text-blue-900 border-blue-300',
+  'Đang giao': 'bg-purple-100 text-purple-900 border-purple-300',
+  'Hoàn thành': 'bg-matcha-soft text-matcha border-green-200',
+  'Đã hủy': 'bg-danger-soft text-danger border-red-200',
+};
+
+function getNextStep(order) {
+  if (order.TrangThaiHD === 'Chờ xác nhận') {
+    return { status: 'Đang pha chế', label: 'Bắt đầu pha chế' };
+  }
+  if (order.TrangThaiHD === 'Đang pha chế') {
+    return order.HinhThucNhanHang === 'Giao hàng'
+      ? { status: 'Đang giao', label: 'Bắt đầu giao' }
+      : { status: 'Hoàn thành', label: 'Hoàn thành' };
+  }
+  if (order.TrangThaiHD === 'Đang giao') {
+    return { status: 'Hoàn thành', label: 'Hoàn thành giao' };
+  }
+  return null;
+}
+
 export function OnlineOrderQueue({ branchId }) {
   const [deliveryType, setDeliveryType] = useState('');
   const [page, setPage] = useState(1);
@@ -50,6 +74,8 @@ export function OnlineOrderQueue({ branchId }) {
   const [pagination, setPagination] = useState({ page: 1, pageSize: 15, totalItems: 0, totalPages: 1 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [notice, setNotice] = useState('');
+  const [updatingId, setUpdatingId] = useState(null);
   const [copiedKey, setCopiedKey] = useState(null);
 
   const [selectedOrder, setSelectedOrder] = useState(null);
@@ -79,6 +105,23 @@ export function OnlineOrderQueue({ branchId }) {
     loadQueue(page, deliveryType);
   }, [page, deliveryType, branchId]);
 
+  const handleAdvanceStatus = async (orderId, nextStatus) => {
+    setUpdatingId(orderId);
+    setError(null);
+    setNotice('');
+    try {
+      const res = await api.updateOrderStatus(orderId, nextStatus);
+      setNotice(res.message);
+      setOrders((prev) =>
+        prev.map((o) => (o.MaHD === orderId ? { ...o, TrangThaiHD: nextStatus } : o))
+      );
+    } catch (err) {
+      setError(err);
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
   const copyPhone = async (phone, key) => {
     if (!phone) return;
     try {
@@ -86,7 +129,7 @@ export function OnlineOrderQueue({ branchId }) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1500);
     } catch {
-      // ignore clipboard denial
+      // ignore
     }
   };
 
@@ -138,9 +181,18 @@ export function OnlineOrderQueue({ branchId }) {
         </Button>
       </div>
 
+      {notice && (
+        <div className="p-3 rounded-xl bg-matcha-soft border border-green-200 text-matcha text-xs font-medium flex items-center justify-between">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice('')} className="underline">
+            Đóng
+          </button>
+        </div>
+      )}
+
       {error && (
         <ErrorBanner
-          title="Không tải được hàng đợi đơn"
+          title="Không thể xử lý yêu cầu"
           code={error.code}
           message={error.message}
           onRetry={() => loadQueue(page, deliveryType)}
@@ -163,6 +215,8 @@ export function OnlineOrderQueue({ branchId }) {
                   ord.GhiChuDonHang && ord.GhiChuDonHang.toLowerCase().includes('tách đá riêng')
                 );
                 const contactPhone = ord.SDTNguoiNhan || ord.SdtKH;
+                const nextStep = getNextStep(ord);
+                const canCancel = ['Chờ xác nhận', 'Đang pha chế'].includes(ord.TrangThaiHD);
                 return (
                   <div
                     key={ord.MaHD}
@@ -173,6 +227,9 @@ export function OnlineOrderQueue({ branchId }) {
                     <div className="space-y-1.5 min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-mono font-bold text-sm text-brand">#{ord.MaHD}</span>
+                        <Badge className={STATUS_BADGE[ord.TrangThaiHD] || STATUS_BADGE['Hoàn thành']}>
+                          {ord.TrangThaiHD}
+                        </Badge>
                         <Badge className={DELIVERY_BADGE[ord.HinhThucNhanHang] || DELIVERY_BADGE['Tại quầy']}>
                           {ord.HinhThucNhanHang === 'Giao hàng' && <Truck className="w-3 h-3" />}
                           {ord.HinhThucNhanHang === 'Đến lấy' && <Store className="w-3 h-3" />}
@@ -244,8 +301,8 @@ export function OnlineOrderQueue({ branchId }) {
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between lg:justify-end gap-4 shrink-0">
-                      <div className="text-right">
+                    <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2 shrink-0">
+                      <div className="text-right mr-2">
                         <div className="text-sm font-bold text-ink tabular-nums">
                           {formatVND(ord.TongTien)}
                         </div>
@@ -254,6 +311,27 @@ export function OnlineOrderQueue({ branchId }) {
                           {ord.PhiGiaoHang > 0 && ` • Ship ${formatVND(ord.PhiGiaoHang)}`}
                         </div>
                       </div>
+                      {nextStep && (
+                        <Button
+                          size="sm"
+                          disabled={updatingId === ord.MaHD}
+                          onClick={() => handleAdvanceStatus(ord.MaHD, nextStep.status)}
+                        >
+                          {nextStep.label}
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
+                      {canCancel && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={updatingId === ord.MaHD}
+                          onClick={() => handleAdvanceStatus(ord.MaHD, 'Đã hủy')}
+                          className="text-danger hover:bg-danger-soft"
+                        >
+                          Hủy
+                        </Button>
+                      )}
                       <Button variant="secondary" size="sm" onClick={() => openDetail(ord.MaHD)}>
                         <Eye className="w-3.5 h-3.5" />
                         Chi tiết
@@ -294,7 +372,13 @@ export function OnlineOrderQueue({ branchId }) {
           <LoadingRows rows={4} />
         ) : (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-canvas p-3.5 rounded-xl border border-line">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-canvas p-3.5 rounded-xl border border-line">
+              <div>
+                <div className="text-ink-muted">Trạng thái</div>
+                <Badge className={`mt-0.5 ${STATUS_BADGE[selectedOrder.TrangThaiHD] || ''}`}>
+                  {selectedOrder.TrangThaiHD}
+                </Badge>
+              </div>
               <div>
                 <div className="text-ink-muted">Hình thức nhận</div>
                 <div className="font-semibold text-ink mt-0.5">{selectedOrder.HinhThucNhanHang}</div>
@@ -312,7 +396,7 @@ export function OnlineOrderQueue({ branchId }) {
                 </div>
               </div>
               {selectedOrder.DiaChiGiaoHang && (
-                <div className="col-span-2 sm:col-span-3">
+                <div className="col-span-2 sm:col-span-4">
                   <div className="text-ink-muted">Địa chỉ & SĐT người nhận</div>
                   <div className="font-semibold text-ink mt-0.5">
                     {selectedOrder.DiaChiGiaoHang} • {selectedOrder.SDTNguoiNhan}
@@ -320,7 +404,7 @@ export function OnlineOrderQueue({ branchId }) {
                 </div>
               )}
               {selectedOrder.GhiChuDonHang && (
-                <div className="col-span-2 sm:col-span-3">
+                <div className="col-span-2 sm:col-span-4">
                   <div className="text-ink-muted">Ghi chú đơn hàng</div>
                   <div className="font-semibold text-brand mt-0.5">{selectedOrder.GhiChuDonHang}</div>
                 </div>
